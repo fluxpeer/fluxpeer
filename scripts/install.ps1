@@ -15,7 +15,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$ManifestUrl = if ($env:FLUXPEER_MANIFEST_URL) { $env:FLUXPEER_MANIFEST_URL } else { "https://raw.githubusercontent.com/fluxpeer/fluxpeer/meta/releases.json" }
+$ManifestUrl = if ($env:FLUXPEER_MANIFEST_URL) { $env:FLUXPEER_MANIFEST_URL } else { "https://raw.githubusercontent.com/fluxpeer/fluxpeer/next/releases.json" }
 $Repo = if ($env:FLUXPEER_REPO) { $env:FLUXPEER_REPO } else { "fluxpeer/fluxpeer" }
 $Target = "x86_64-pc-windows-msvc"
 

@@ -18,7 +18,7 @@
 
 set -eu
 
-MANIFEST_URL="${FLUXPEER_MANIFEST_URL:-https://raw.githubusercontent.com/fluxpeer/fluxpeer/meta/releases.json}"
+MANIFEST_URL="${FLUXPEER_MANIFEST_URL:-https://raw.githubusercontent.com/fluxpeer/fluxpeer/next/releases.json}"
 REPO="${FLUXPEER_REPO:-fluxpeer/fluxpeer}"
 CHANNEL="${FLUXPEER_CHANNEL:-beta}"
 VERSION=""

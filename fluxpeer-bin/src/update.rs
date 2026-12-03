@@ -12,7 +12,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/fluxpeer/fluxpeer/meta/releases.json";
+    "https://raw.githubusercontent.com/fluxpeer/fluxpeer/next/releases.json";
 
 const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 const CACHE_TTL_SECS: u64 = 24 * 3600;

@@ -1,0 +1,96 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-03T14:11:32Z",
+  "channels": {
+    "beta": {
+      "cli": {
+        "version": "0.9.0-beta.3",
+        "tag": "v0.9.0-beta.3",
+        "release_url": "https://github.com/fluxpeer/fluxpeer/releases/tag/v0.9.0-beta.3",
+        "assets": {
+          "aarch64-apple-darwin": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-v0.9.0-beta.3-aarch64-apple-darwin.tar.gz",
+            "sha256": "65e4096c5098bce0e3acf205f90b3bb39dd06a7157f39a51a7c6878797975243"
+          },
+          "aarch64-unknown-linux-musl": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-v0.9.0-beta.3-aarch64-unknown-linux-musl.tar.gz",
+            "sha256": "a7b341552212b91ba8475d121e630cec4e6be0146047806a5fe6c3f8905129c4"
+          },
+          "deb-amd64": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer_0.9.0~beta.3_amd64.deb",
+            "sha256": "de00623f33fc662d62e01d87780e3fb68a745cd1838ca775ce3819e9aae83f34"
+          },
+          "deb-arm64": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer_0.9.0~beta.3_arm64.deb",
+            "sha256": "ea88755e74823ed32a251208207b2c79a90cdcb75798ec95527edf234db576d7"
+          },
+          "rpm-amd64": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-0.9.0~beta.3-1.x86_64.rpm",
+            "sha256": "2f5ed1d8d3330ac235cd857c6a2223bd2ee7f593386a1341c1348e3c571b4f8f"
+          },
+          "rpm-arm64": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-0.9.0~beta.3-1.aarch64.rpm",
+            "sha256": "1ac8271696f987149334731b716474f7c5568f712cf363d36a96d9ba5614cf01"
+          },
+          "x86_64-apple-darwin": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-v0.9.0-beta.3-x86_64-apple-darwin.tar.gz",
+            "sha256": "3c83224612965437ad1ba0e2e865c999fdc02273deefb5119850fb0e5074cb89"
+          },
+          "x86_64-pc-windows-msvc": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-v0.9.0-beta.3-x86_64-pc-windows-msvc.zip",
+            "sha256": "2df73ba0a62be13f3ce8afdead9fdfcc80e282241b4b1d54095bb97059c069c1"
+          },
+          "x86_64-unknown-linux-musl": {
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-v0.9.0-beta.3-x86_64-unknown-linux-musl.tar.gz",
+            "sha256": "45c99e82874f487d52bdafa4ce256c9171b4e13d5e5b07fb6450edcd8de74c00"
+          }
+        }
+      },
+      "desktop": {
+        "version": "0.9.0-beta.2",
+        "tag": "v0.9.0-beta.2",
+        "release_url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/tag/v0.9.0-beta.2",
+        "assets": {
+          "aarch64-apple-darwin": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.2/fluxpeer-desktop-v0.9.0-beta.2-aarch64-apple-darwin.tar.gz",
+            "sha256": "3c4f9070235e094e234a30ceecab07757986de627ff971b6b03f6ff0e7005300"
+          },
+          "x86_64-apple-darwin": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.2/fluxpeer-desktop-v0.9.0-beta.2-x86_64-apple-darwin.tar.gz",
+            "sha256": "b6ab94b3f1ce600b6fc6463e03cab6e85d85a06f559d79809dcc69f5a1724ecc"
+          },
+          "x86_64-pc-windows-msvc": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.2/fluxpeer-desktop-v0.9.0-beta.2-x86_64-pc-windows-msvc.zip",
+            "sha256": "6a47ddc38735d19fd78e4986d3f439476f0297c2e3ae77129794165c560205d5"
+          },
+          "x86_64-unknown-linux-gnu": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.2/fluxpeer-desktop-v0.9.0-beta.2-x86_64-unknown-linux-gnu.tar.gz",
+            "sha256": "9e8af6c8cd0e1dfdc21f352543d54efd399c54e39c638b2c448153e80446da97"
+          }
+        }
+      },
+      "android": {
+        "version": "0.9.0-beta.3",
+        "tag": "v0.9.0-beta.3",
+        "release_url": "https://github.com/fluxpeer/fluxpeer-app/releases/tag/v0.9.0-beta.3",
+        "assets": {
+          "apk": {
+            "url": "https://github.com/fluxpeer/fluxpeer-app/releases/download/v0.9.0-beta.3/fluxpeer-android-v0.9.0-beta.3.apk",
+            "sha256": "32013fcef5d64cc965078fe19149007dcf1701167b4037a22c80aca5c95a4f59"
+          }
+        }
+      },
+      "admin": {
+        "version": "0.9.0-beta.3",
+        "tag": "v0.9.0-beta.3",
+        "release_url": "https://github.com/fluxpeer/fluxpeer-admin/releases/tag/v0.9.0-beta.3",
+        "assets": {
+          "tarball": {
+            "url": "https://github.com/fluxpeer/fluxpeer-admin/releases/download/v0.9.0-beta.3/fluxpeer-admin-v0.9.0-beta.3.tar.gz",
+            "sha256": "fd5e7383506e6acb66f446ca011286c94f0308c83f02f80c953e57aa6067c4fc"
+          }
+        }
+      }
+    }
+  }
+}

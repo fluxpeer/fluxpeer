@@ -131,21 +131,21 @@ jobs:
           generate_release_notes: true
           files: artifacts/*
 
-      - name: Update meta/releases.json
+      - name: Update next/releases.json
         shell: bash
         run: |
           TAG="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
-          git fetch origin meta:meta
-          git worktree add meta-repo meta
-          python3 scripts/update-meta-manifest.py meta-repo/releases.json cli "${TAG}" artifacts/SHA256SUMS.txt
-          cd meta-repo
+          git fetch origin next:next
+          git worktree add next-repo next
+          python3 scripts/update-meta-manifest.py next-repo/releases.json cli "${TAG}" artifacts/SHA256SUMS.txt
+          cd next-repo
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           if ! git diff --quiet releases.json; then
             git add releases.json
-            git commit -m "chore(meta): update cli to ${TAG}"
-            git push origin meta
+            git commit -m "chore(releases): update cli to ${TAG}"
+            git push origin next
           fi
