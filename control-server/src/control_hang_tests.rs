@@ -27,7 +27,7 @@ async fn fast_watch(State(store): State<Arc<SqlStore>>, Path(id): Path<String>, 
     let network = store.network_of(&id).await.map_err(sql_status)?.ok_or(StatusCode::NOT_FOUND)?;
     let credential = WatchCredential { bearer: bearer_token(&headers).unwrap().into(), master: false };
     let updates = store.subscribe(&network);
-    Ok(ws.on_upgrade(move |socket| sql_watch_loop_with_idle(socket, store, id, credential, updates, Duration::from_millis(600))))
+    Ok(ws.on_upgrade(move |socket| sql_watch_loop_with_idle(socket, store, id, credential, updates, Duration::from_millis(1200))))
 }
 
 async fn workload(duration: Duration, long: bool) {
