@@ -113,16 +113,19 @@ pub(crate) async fn tcp_direct_manager(
         tokio::spawn(async move {
             let mut backoff = Duration::from_millis(100);
             loop {
-                let (mut stream, _) = match listener.accept().await {
-                    Ok(v) => {
-                        backoff = Duration::from_millis(100);
-                        v
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, ?backoff, "tcp-direct accept error; backing off");
-                        tokio::time::sleep(backoff).await;
-                        backoff = (backoff * 2).min(Duration::from_secs(1));
-                        continue;
+                let (mut stream, _) = tokio::select! {
+                    _ = conn_tx.closed() => return,
+                    res = listener.accept() => match res {
+                        Ok(v) => {
+                            backoff = Duration::from_millis(100);
+                            v
+                        }
+                        Err(e) => {
+                            tracing::warn!(error = %e, ?backoff, "tcp-direct accept error; backing off");
+                            tokio::time::sleep(backoff).await;
+                            backoff = (backoff * 2).min(Duration::from_secs(1));
+                            continue;
+                        }
                     }
                 };
                 let Ok(permit) = inbound_limit.clone().try_acquire_owned() else {
@@ -163,18 +166,26 @@ pub(crate) async fn tcp_direct_manager(
         tracing::warn!(port = listen_port, "tcp-direct: bind failed; accept disabled");
     }
 
-    // Dial loop per initiator peer: keep one connection up, redial on drop.
+    // Dial loop per initiator peer: keep one connection up, redial with exponential backoff,
+    // and exit cleanly when the daemon shuts down (conn_tx closes).
     for (pk, cands) in targets {
         let (in_tx, conn_tx, gctr) = (in_tx.clone(), conn_tx.clone(), gctr.clone());
         tokio::spawn(async move {
+            let mut backoff = Duration::from_secs(2);
             loop {
+                if conn_tx.is_closed() || in_tx.is_closed() {
+                    return;
+                }
                 let mut connected = false;
                 for cand in &cands {
+                    if conn_tx.is_closed() || in_tx.is_closed() {
+                        return;
+                    }
                     // Protect-before-connect (mobile): the direct egress socket must
                     // leave on the real interface, not loop into the tun.
                     let dial = tokio::time::timeout(Duration::from_secs(4), fp_transport::connect_tcp(*cand)).await;
                     let Ok(Ok(mut stream)) = dial else { continue };
-                    if stream.write_all(&own_pub).await.is_err() {
+                    if !matches!(tokio::time::timeout(TCP_DIRECT_WRITE_TIMEOUT, stream.write_all(&own_pub)).await, Ok(Ok(()))) {
                         continue;
                     }
                     stream.set_nodelay(true).ok();
@@ -185,12 +196,22 @@ pub(crate) async fn tcp_direct_manager(
                     }
                     tracing::info!(peer = %hex::encode(&pk[..4]), addr = %cand, "tcp-direct dialed");
                     connected = true;
+                    backoff = Duration::from_secs(2);
                     frame_pump(stream, pk, in_tx.clone(), out_rx).await;
                     let _ = conn_tx.send((pk, g, None)).await;
                     break;
                 }
-                // Backoff before the next (re)dial sweep.
-                tokio::time::sleep(Duration::from_secs(if connected { 2 } else { 5 })).await;
+                let wait = if connected {
+                    Duration::from_secs(2)
+                } else {
+                    let cur = backoff;
+                    backoff = (backoff * 2).min(Duration::from_secs(30));
+                    cur
+                };
+                tokio::select! {
+                    _ = conn_tx.closed() => return,
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         });
     }

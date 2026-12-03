@@ -18,6 +18,10 @@ use std::time::{Duration, Instant};
 const PLAIN_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
 const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_MAX_CONNECTIONS: usize = 4096;
+/// Per-client sustained byte-rate ceiling (256 MiB/s) + burst (32 MiB) so a
+/// single client cannot flood the relay with max-size 64 KiB frames.
+const DEFAULT_BYTES_PER_SEC: u32 = 256 * 1024 * 1024;
+const DEFAULT_BYTES_BURST: u32 = 32 * 1024 * 1024;
 
 use fp_transport_tcp_bond::TcpBondConnector;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -265,7 +269,9 @@ impl RelayServer {
 
         // 3. Register; `self_tx` carries self-addressed replies (Pong/PeerGone).
         let (self_tx, mut out_rx) = self.hub.connect_authenticated(pubkey, Some(identity));
-        let mut bucket = TokenBucket::new(self.cfg.rate_per_sec, self.cfg.burst, Instant::now());
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(self.cfg.rate_per_sec, self.cfg.burst, now);
+        let mut byte_bucket = TokenBucket::new(DEFAULT_BYTES_PER_SEC, DEFAULT_BYTES_BURST, now);
 
         // 4. Pump: interleave outbound delivery and inbound routing.
         // Pin the idle sleep outside the loop so outbound traffic never resets it.
@@ -288,7 +294,7 @@ impl RelayServer {
                     Ok(bytes) => match Frame::decode(&bytes) {
                         Ok((frame, _)) => {
                             idle.as_mut().reset(tokio::time::Instant::now() + PLAIN_TCP_IDLE_TIMEOUT);
-                            self.handle_inbound(pubkey, frame, &self_tx, &mut bucket);
+                            self.handle_inbound(pubkey, frame, &self_tx, &mut bucket, &mut byte_bucket);
                         }
                         Err(_) => break "protocol error",
                     },
@@ -342,7 +348,9 @@ impl RelayServer {
         // 3. Register; `self_tx` lets us queue self-addressed replies (Pong/PeerGone)
         // through the same single write path as relayed frames.
         let (self_tx, mut out_rx) = self.hub.connect_authenticated(pubkey, Some(identity));
-        let mut bucket = TokenBucket::new(self.cfg.rate_per_sec, self.cfg.burst, Instant::now());
+        let now = Instant::now();
+        let mut bucket = TokenBucket::new(self.cfg.rate_per_sec, self.cfg.burst, now);
+        let mut byte_bucket = TokenBucket::new(DEFAULT_BYTES_PER_SEC, DEFAULT_BYTES_BURST, now);
 
         // 4. Pump: interleave outbound delivery and inbound routing.
         // Pin the idle sleep outside the loop so outbound traffic never resets it.
@@ -364,7 +372,7 @@ impl RelayServer {
                 inbound = reader.next_frame() => match inbound {
                     Ok(Some(frame)) => {
                         idle.as_mut().reset(tokio::time::Instant::now() + PLAIN_TCP_IDLE_TIMEOUT);
-                        self.handle_inbound(pubkey, frame, &self_tx, &mut bucket);
+                        self.handle_inbound(pubkey, frame, &self_tx, &mut bucket, &mut byte_bucket);
                     }
                     Ok(None) => break "client closed",
                     Err(_) => break "protocol/io error",
@@ -384,10 +392,13 @@ impl RelayServer {
         frame: Frame,
         self_tx: &tokio::sync::mpsc::Sender<Frame>,
         bucket: &mut TokenBucket,
+        byte_bucket: &mut TokenBucket,
     ) {
+        let now = Instant::now();
         match frame {
-            Frame::SendPacket { .. } => {
-                if !bucket.allow(Instant::now()) {
+            Frame::SendPacket { ref payload, .. } => {
+                let bytes = payload.len().clamp(1, u32::MAX as usize) as u32;
+                if !bucket.allow(now) || !byte_bucket.allow_n(bytes, now) {
                     return; // rate-limited: drop silently (best-effort transport)
                 }
                 if let Routed::PeerGone(dst) = self.hub.route_session(from, Some(self_tx), frame) {
@@ -395,7 +406,7 @@ impl RelayServer {
                 }
             }
             Frame::Ping { data } => {
-                if !bucket.allow(Instant::now()) {
+                if !bucket.allow(now) {
                     return;
                 }
                 let _ = self_tx.try_send(Frame::Pong { data });

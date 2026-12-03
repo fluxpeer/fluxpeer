@@ -28,14 +28,19 @@ impl TokenBucket {
 
     /// Try to consume one token at time `now`. Returns `true` if allowed.
     pub fn allow(&mut self, now: Instant) -> bool {
-        // Refill based on elapsed time (saturating; clocks are monotonic but be safe).
+        self.allow_n(1, now)
+    }
+
+    /// Try to consume `cost` tokens at time `now`. Returns `true` if allowed.
+    pub fn allow_n(&mut self, cost: u32, now: Instant) -> bool {
         let elapsed = now.saturating_duration_since(self.last).as_secs_f64();
         if elapsed > 0.0 {
             self.tokens = (self.tokens + elapsed * self.rate_per_sec).min(self.capacity);
             self.last = now;
         }
-        if self.tokens >= 1.0 {
-            self.tokens -= 1.0;
+        let need = cost.max(1) as f64;
+        if self.tokens >= need {
+            self.tokens -= need;
             true
         } else {
             false

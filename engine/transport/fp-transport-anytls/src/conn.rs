@@ -281,6 +281,9 @@ impl ManagedConnection {
     }
 
     pub async fn ping(&self, timeout: std::time::Duration) -> Result<(), fp_transport::Error> {
+        if self.health.is_dead() {
+            return Err(fp_transport::Error::UnexpectedResult("connection dead".into()));
+        }
         self.health.mark_ping_sent().await;
         match tokio::time::timeout(timeout, self.open_stream()).await {
             Ok(Ok(stream)) => {
