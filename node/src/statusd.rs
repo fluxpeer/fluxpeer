@@ -87,12 +87,20 @@ pub(crate) async fn serve(
     address: Ipv4Addr,
     identity: Identity,
 ) {
+    #[cfg(target_os = "android")]
+    {
+        let _ = (sock_path, reg, apply_status, own_priv_hex, own_pub_hex, iface, listen_port, address, identity);
+        return;
+    }
+
+    #[cfg(not(target_os = "android"))]
     let _ = std::fs::remove_file(sock_path.with_extension("error"));
+    #[cfg(not(target_os = "android"))]
     if let Some(dir) = sock_path.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
 
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         let _ = std::fs::remove_file(&sock_path); // clear a stale socket
         let listener = match UnixListener::bind(&sock_path) {
