@@ -782,9 +782,31 @@ impl WorkerState {
     }
 
     async fn on_tun_egress(&mut self, pk: [u8; 32], pkt: &[u8], ebuf: &mut [u8], gso: &mut crate::gso::GsoBatch) {
-        let Some(peer) = self.peers.iter_mut().find(|p| p.pubkey == pk && p.handshaked) else {
+        let Some(pos) = self.peers.iter().position(|p| p.pubkey == pk) else {
             return;
         };
+        if !self.peers[pos].handshaked {
+            // Demand-driven handshake: local egress traffic arrived for a peer with no
+            // active session yet (e.g. we are the responder and just restarted while the
+            // remote initiator still considers its pre-restart session alive). Sending a
+            // rate-limited INIT here is safe because we have no live session to desync,
+            // and converges in 1 RTT instead of waiting ~30s for the peer's keepalive.
+            let now = Instant::now();
+            let peer = &mut self.peers[pos];
+            if !peer
+                .init_sent_at
+                .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+                && emit_rekey(peer, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+            {
+                peer.init_sent_at = Some(now);
+                tracing::info!(
+                    peer = %hex::encode(&peer.pubkey[..4]),
+                    "egress traffic before handshake; triggering demand handshake"
+                );
+            }
+            return;
+        }
+        let peer = &mut self.peers[pos];
         let Ok(enc) = peer.raw.on_send(pkt, ebuf) else {
             return;
         };
