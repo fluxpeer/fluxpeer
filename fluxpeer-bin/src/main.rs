@@ -5,6 +5,8 @@
 //! standalone `control-server` / `relay-server` / `fp-node` / `fp` bins remain as
 //! thin wrappers over the same libs.
 
+mod update;
+
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Parser)]
@@ -94,6 +96,21 @@ enum Cmd {
         /// Write the config but don't bring the tunnel up.
         #[arg(long)]
         no_run: bool,
+    },
+    /// Check for updates or self-update the `fluxpeer` binary from GitHub Releases.
+    Update {
+        /// Only check whether a newer version is available without installing.
+        #[arg(long)]
+        check: bool,
+        /// Release channel (`beta` or `stable`; defaults to current binary's channel).
+        #[arg(long)]
+        channel: Option<String>,
+        /// Reinstall even if already on the latest version.
+        #[arg(long)]
+        force: bool,
+        /// Override release manifest URL (default: GitHub meta/releases.json).
+        #[arg(long)]
+        manifest_url: Option<String>,
     },
     /// Hidden firewall backend self-test hook for task/e2e validation.
     #[command(hide = true)]
@@ -287,13 +304,25 @@ async fn main() -> anyhow::Result<()> {
             out,
             no_run,
         } => fluxpeer_node::join(&token, name, out, no_run).await?,
-        Cmd::Show { iface, json } => fluxpeer_node::show(iface, json).await?,
+        Cmd::Show { iface, json } => {
+            fluxpeer_node::show(iface, json).await?;
+            if !json {
+                update::maybe_print_update_hint().await;
+            }
+        }
         Cmd::Up { config_dir, addr } => {
             fluxpeer_node::daemon(config_dir.unwrap_or_else(fluxpeer_node::config_dir), addr).await?
         }
         Cmd::Networks { config_dir } => {
-            fluxpeer_node::list_networks(&config_dir.unwrap_or_else(fluxpeer_node::config_dir))?
+            fluxpeer_node::list_networks(&config_dir.unwrap_or_else(fluxpeer_node::config_dir))?;
+            update::maybe_print_update_hint().await;
         }
+        Cmd::Update {
+            check,
+            channel,
+            force,
+            manifest_url,
+        } => update::run_update(check, channel, force, manifest_url).await?,
         Cmd::UseExit {
             mode,
             iface,

@@ -1,0 +1,30 @@
+name: fluxpeer
+arch: "${NFPM_ARCH}"
+platform: linux
+version: "${NFPM_VERSION}"
+section: net
+priority: optional
+maintainer: "Fluxpeer Maintainers <maintainers@fluxpeer.org>"
+description: |
+  Fluxpeer — self-hosted WireGuard-based mesh VPN with multi-transport relay.
+  Single binary providing mesh node, daemon, relay server, and control plane.
+homepage: "https://fluxpeer.org"
+license: "BSD-3-Clause"
+
+contents:
+  - src: "${NFPM_BIN}"
+    dst: /usr/bin/fluxpeer
+    file_info:
+      mode: 0755
+  - src: packaging/linux/fluxpeer.service
+    dst: /lib/systemd/system/fluxpeer.service
+    file_info:
+      mode: 0644
+  - dst: /etc/fluxpeer
+    type: dir
+    file_info:
+      mode: 0700
+
+scripts:
+  postinstall: packaging/linux/postinstall.sh
+  preremove: packaging/linux/preremove.sh

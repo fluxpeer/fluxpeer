@@ -1,30 +1,15 @@
 [Unit]
-Description=fluxpeer mesh daemon
+Description=Fluxpeer Mesh VPN Daemon
 Documentation=https://fluxpeer.org
 After=network-online.target
 Wants=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/usr/local/bin/fluxpeer up
-Restart=on-failure
+ExecStart=/usr/bin/fluxpeer up --config-dir /etc/fluxpeer
+Restart=always
 RestartSec=3
-# Sockets + daemon token live under /run/fluxpeer.
-RuntimeDirectory=fluxpeer
-RuntimeDirectoryMode=0755
-# Durable DNS ownership must remain writable with ProtectSystem=strict.
-StateDirectory=fluxpeer
-StateDirectoryMode=0700
-# Runs as root: the TUN device, routes, and DNS need CAP_NET_ADMIN. The config dir
-# (/etc/fluxpeer) holds per-network configs + the daemon token the GUI reads.
-#
-# Optional hardening (uncomment if your setup doesn't manage DNS/resolv.conf):
-#   AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
-#   CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
-#   NoNewPrivileges=yes
-#   ProtectSystem=strict
-#   ReadWritePaths=/etc/fluxpeer /run/fluxpeer
-#   DeviceAllow=/dev/net/tun rw
+LimitNOFILE=65536
 
 [Install]
 WantedBy=multi-user.target
