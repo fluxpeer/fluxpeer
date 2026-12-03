@@ -3,7 +3,7 @@ use bytes::BufMut;
 pub struct Codec;
 
 const LENGTH_SIZE: usize = 4;
-const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MB
+const MAX_FRAME_SIZE: usize = 256 * 1024; // 256 KiB (ample for 64 KiB tunnel packets + overhead)
 
 impl tokio_util::codec::Encoder<Vec<u8>> for Codec {
     type Error = fp_transport::Error;
@@ -53,7 +53,7 @@ impl tokio_util::codec::Decoder for Codec {
     fn decode(&mut self, src: &mut bytes::BytesMut) -> Result<Option<Self::Item>, Self::Error> {
         let src_len = src.len();
 
-        if src_len <= 4 {
+        if src_len < 4 {
             // Not enough data to read header marker.
             return Ok(None);
         }
@@ -69,9 +69,9 @@ impl tokio_util::codec::Decoder for Codec {
             )));
         }
 
-        if (src_len) < 4 + length {
-            // Not enough data to read length marker.
-            src.reserve(4 + length - src.len());
+        if src_len < 4 + length {
+            // Cap incremental pre-allocation so a 4-byte length header cannot force large upfront allocation.
+            src.reserve((4 + length - src.len()).min(64 * 1024));
 
             return Ok(None);
         }

@@ -28,8 +28,12 @@ pub async fn authenticate_client<R: AsyncReadExt + Unpin>(
     let mut password_hash = [0u8; 32];
     reader.read_exact(&mut password_hash).await?;
 
-    // Verify password
-    if password_hash != *expected_password_hash {
+    // Constant-time password hash comparison to avoid timing side-channels.
+    let mut diff = 0u8;
+    for (a, b) in password_hash.iter().zip(expected_password_hash.iter()) {
+        diff |= a ^ b;
+    }
+    if diff != 0 {
         return Err(AnyTlsError::AuthenticationFailed);
     }
 
@@ -72,9 +76,10 @@ pub async fn send_authentication<W: AsyncWriteExt + Unpin>(
     // Write padding0_length
     writer.write_all(&padding_len.to_be_bytes()).await?;
 
-    // Write padding0
+    // Write random padding0 bytes (avoid all-zero fingerprint).
     if padding_len > 0 {
-        let padding = vec![0u8; padding_len as usize];
+        let mut padding = vec![0u8; padding_len as usize];
+        rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut padding);
         writer.write_all(&padding).await?;
     }
 

@@ -29,7 +29,7 @@ type ReadyMsg = (Arc<BondGroup>, std::net::IpAddr, Vec<u8>);
 
 struct PendingBond {
     group: std::sync::Weak<BondGroup>,
-    arrived: std::sync::atomic::AtomicU8,
+    arrived: std::sync::atomic::AtomicUsize,
 }
 
 /// Reusable processor for already-established AnyTLS TcpStreams.
@@ -153,14 +153,14 @@ impl AnytlsAcceptor {
                     bond_id,
                     PendingBond {
                         group: Arc::downgrade(&group),
-                        arrived: std::sync::atomic::AtomicU8::new(0),
+                        arrived: std::sync::atomic::AtomicUsize::new(0),
                     },
                 );
-                (true, group, 0u8, Some(promoted))
+                (true, group, 0usize, Some(promoted))
             }
         }; // lock released before any await
 
-        let conn_idx = if is_primary { 0usize } else { idx as usize + 1 };
+        let conn_idx = if is_primary { 0usize } else { idx.saturating_add(1) };
         let health = Arc::new(ConnHealth::new(&self.config));
         let group_for_driver = group.clone();
         tokio::spawn(async move {
@@ -188,7 +188,7 @@ impl AnytlsAcceptor {
 
         if !is_primary {
             tracing::info!(
-                arrived = usize::from(idx) + 2,
+                arrived = idx + 2,
                 expected = bond_total,
                 "Secondary bond connection joined"
             );

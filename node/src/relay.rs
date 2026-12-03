@@ -384,6 +384,17 @@ pub(crate) async fn relay_supervisor(
         let mut app_gone = false;
         loop {
             tokio::select! {
+                changed = targets.changed() => {
+                    if changed.is_err() {
+                        app_gone = true;
+                        break;
+                    }
+                    let snapshot = targets.borrow_and_update();
+                    if !snapshot.contains(&t) {
+                        tracing::info!(addr = %t.addr, "relay target removed from directory; switching");
+                        break;
+                    }
+                }
                 out = app_out_rx.recv() => match out {
                     Some(msg) => {
                         if conn_out.send(msg).await.is_err() {

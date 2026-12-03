@@ -10,7 +10,10 @@ impl fp_transport::Listener for Listener {
         &self,
         closer: &mut tokio::sync::mpsc::UnboundedReceiver<()>,
     ) -> Result<fp_transport::AcceptResponse, fp_transport::Error> {
-        let (stream, addr) = self.listener.accept().await?;
+        let (stream, addr) = tokio::select! {
+            res = self.listener.accept() => res?,
+            _ = closer.recv() => return Err(fp_transport::Error::ListenerHasBeenClosed),
+        };
         let peer_addr = addr.ip();
         tracing::info!("[fp-transport-tcp] accept new connection: {}", addr);
         // Delegate the split+Codec+first-frame read to the reusable acceptor unit

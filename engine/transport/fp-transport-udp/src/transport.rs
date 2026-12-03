@@ -42,6 +42,7 @@ impl fp_transport::TransportReceiver for ChannelReceiver {
 /// UDP receiver that reads directly from a socket (used by the client-side connector).
 pub struct Receiver {
     pub(crate) stream: Option<std::sync::Arc<tokio::net::UdpSocket>>,
+    pub(crate) buf: Vec<u8>,
 }
 
 #[async_trait::async_trait]
@@ -51,10 +52,8 @@ impl fp_transport::TransportReceiver for Receiver {
             .stream
             .as_ref()
             .ok_or_else(|| fp_transport::Error::UnexpectedResult("receiver closed".into()))?;
-        let mut buf = vec![0u8; 65535];
-        let n = socket.recv(&mut buf).await?;
-        buf.truncate(n);
-        Ok(buf)
+        let n = socket.recv(&mut self.buf).await?;
+        Ok(self.buf[..n].to_vec())
     }
 
     async fn close(&mut self) {

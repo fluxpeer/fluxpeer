@@ -16,8 +16,8 @@
 pub const CLIENT_PROTOCOL_VERSION: u32 = 1;
 /// Data-plane protocol the node/relay server side speaks.
 pub const SERVER_PROTOCOL_VERSION: u32 = 1;
-/// Relay protocol version (DERP-style relay).
-pub const RELAY_PROTOCOL_VERSION: u32 = 1;
+/// Relay protocol version (DERP-style relay, unified with relay-server v2).
+pub const RELAY_PROTOCOL_VERSION: u32 = 2;
 
 /// Oldest client protocol version the server still accepts.
 pub const MIN_SUPPORTED_CLIENT_PROTOCOL_VERSION: u32 = 1;

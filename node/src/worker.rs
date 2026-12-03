@@ -392,7 +392,7 @@ impl WorkerState {
                 status::T_NONE
             } else if !self.force_relay && !peer.prefer_relay && !peer.prefer_tcp && peer.direct_addr.is_some() {
                 status::T_UDP_DIRECT
-            } else if !self.force_relay && peer.tcp_out.is_some() {
+            } else if !self.force_relay && !peer.prefer_relay && peer.tcp_out.is_some() {
                 status::T_TCP_DIRECT
             } else if self.relay_out.as_ref().is_some_and(RelayOut::available) {
                 status::T_RELAY
@@ -769,6 +769,10 @@ impl WorkerState {
         };
         peer.candidates = candidates.clone();
         peer.disco_validated = false; // re-validate against the new endpoints
+        if let Some(addr) = peer.direct_addr && !candidates.contains(&addr) {
+            peer.direct_addr = None;
+        }
+        peer.flaps = 0; // legitimate WAN IP change: allow immediate direct recovery
         if !self.force_relay && let Some(ping) = peer.disco_ping(self.own_pub.as_bytes()) {
             for c in &candidates {
                 let _ = self.udp.send_to(&ping, *c).await;

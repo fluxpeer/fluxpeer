@@ -396,7 +396,7 @@ pub async fn build_client_bond(
 
 // -- Length-prefixed framing helpers --
 
-const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MB
+const MAX_FRAME_SIZE: usize = 256 * 1024; // 256 KiB
 
 /// Write one length-prefixed frame WITHOUT flushing — the caller flushes once per
 /// batch (see the send task). Per-frame flush would pin throughput to a yamux

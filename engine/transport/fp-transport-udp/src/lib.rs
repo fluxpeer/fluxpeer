@@ -10,7 +10,9 @@ pub use transport::{ChannelReceiver, Receiver, Sender};
 fn set_socket(socket: socket2::Socket) -> Result<socket2::Socket, fp_transport::Error> {
     socket.set_reuse_address(true)?;
     socket.set_nonblocking(true)?;
-    socket.set_keepalive(true)?;
+    // Best-effort larger UDP buffers for high-throughput mesh traffic.
+    let _ = socket.set_recv_buffer_size(2 * 1024 * 1024);
+    let _ = socket.set_send_buffer_size(2 * 1024 * 1024);
     Ok(socket)
 }
 
@@ -22,7 +24,10 @@ pub(crate) fn split(socket: tokio::net::UdpSocket) -> Result<fp_transport::Sende
         Box::new(crate::Sender {
             sink: Some(socket.clone()),
         }),
-        Box::new(crate::Receiver { stream: Some(socket) }),
+        Box::new(crate::Receiver {
+            stream: Some(socket),
+            buf: vec![0u8; 65535],
+        }),
     ))
 }
 

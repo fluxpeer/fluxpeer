@@ -373,7 +373,7 @@ pub async fn build_client_bond(
 
 // ── Length-prefixed framing helpers ──
 
-const MAX_FRAME_SIZE: usize = 16 * 1024 * 1024; // 16 MB
+const MAX_FRAME_SIZE: usize = 256 * 1024; // 256 KiB
 
 async fn write_frame<W: AsyncWriteExt + Unpin>(w: &mut W, data: &[u8]) -> Result<(), std::io::Error> {
     if data.len() > MAX_FRAME_SIZE {

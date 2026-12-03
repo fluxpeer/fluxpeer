@@ -70,7 +70,7 @@ impl Inner {
             vec![]
         };
 
-        let _ = self.sender.send(packet).await;
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(500), self.sender.send(packet)).await;
         self.sender.close().await;
         let _ = self.closer.send(reason);
         tracing::warn!("peer inner closed")
