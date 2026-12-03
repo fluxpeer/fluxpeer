@@ -6,9 +6,8 @@ automatic relay fallback when it can't, and continuous path selection in between
 WireGuard-compatible, fast, and auditable end to end. **Not** a public-exit VPN by
 default — it's split-tunnel private networking (you choose what's routed).
 
-You can self-host the entire stack from this repository. A managed service
-(**fluxpeer.com**) runs the same engine for those who'd rather not run servers — that's
-optional convenience, not lock-in.
+You can self-host the entire stack from this repository. fluxpeer is part of the
+[Sylvode](https://sylvode.org) open-source product family.
 
 ## Open core
 
@@ -16,7 +15,6 @@ optional convenience, not lock-in.
 |---|---|
 | Engine, CLI, SDK, control/relay/node servers (this repo) | **BSD-3-Clause** |
 | GUI clients (mobile, desktop) | **AGPL-3.0** |
-| The managed/commercial plane (billing, IP marketplace, hosted infra) | proprietary, separate |
 
 See [`LICENSING.md`](LICENSING.md) and [`TRADEMARKS.md`](TRADEMARKS.md). The data plane
 is open source, so the no-logs claim is verifiable, not just asserted.

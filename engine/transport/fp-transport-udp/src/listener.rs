@@ -9,12 +9,21 @@ use tokio::sync::{Mutex, mpsc};
 /// routes datagrams to per-peer mpsc channels. `accept()` picks up the first
 /// packet from a previously-unseen peer, registers a channel for it, and
 /// returns sender/receiver handles.
+const MAX_UDP_PEERS: usize = 4096;
+
 #[derive(Debug)]
 pub struct Listener {
     pub(crate) timeout: std::time::Duration,
     pub(crate) listener: Arc<tokio::net::UdpSocket>,
     pub(crate) peers: Arc<Mutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
     pub(crate) new_peer_rx: Mutex<mpsc::Receiver<(Vec<u8>, SocketAddr)>>,
+    _dispatcher: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self._dispatcher.abort();
+    }
 }
 
 impl Listener {
@@ -27,31 +36,47 @@ impl Listener {
         // Spawn dispatcher task
         let dispatch_socket = socket.clone();
         let dispatch_peers = peers.clone();
-        tokio::spawn(async move {
+        let dispatcher = tokio::spawn(async move {
             let mut buf = vec![0u8; 65535];
             loop {
                 let (n, addr) = match dispatch_socket.recv_from(&mut buf).await {
                     Ok(v) => v,
                     Err(e) => {
                         tracing::warn!("[fp-transport-udp] dispatcher recv error: {e}");
-                        break;
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                        continue;
                     }
                 };
                 let data = buf[..n].to_vec();
 
                 let mut map = dispatch_peers.lock().await;
                 if let Some(tx) = map.get(&addr) {
-                    // Known peer — route to its channel
-                    if tx.send(data).await.is_err() {
-                        // Peer receiver dropped; remove from map
-                        map.remove(&addr);
+                    // Known peer — never `.await` while holding the peers lock;
+                    // UDP is lossy, so drop on backpressure rather than deadlocking.
+                    match tx.try_send(data) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            tracing::debug!("[fp-transport-udp] peer {addr} queue full, dropping datagram");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => {
+                            map.remove(&addr);
+                        }
                     }
                 } else {
-                    // New peer — notify accept()
+                    if map.len() >= MAX_UDP_PEERS {
+                        map.retain(|_, tx| !tx.is_closed());
+                    }
+                    let over_cap = map.len() >= MAX_UDP_PEERS;
                     drop(map);
-                    if new_peer_tx.send((data, addr)).await.is_err() {
-                        // Listener dropped; stop dispatcher
-                        break;
+                    if over_cap {
+                        continue;
+                    }
+                    match new_peer_tx.try_send((data, addr)) {
+                        Ok(()) => {}
+                        Err(mpsc::error::TrySendError::Full(_)) => {
+                            tracing::debug!("[fp-transport-udp] accept queue full, dropping new peer {addr}");
+                        }
+                        Err(mpsc::error::TrySendError::Closed(_)) => break,
                     }
                 }
             }
@@ -62,6 +87,7 @@ impl Listener {
             listener: socket,
             peers,
             new_peer_rx: Mutex::new(new_peer_rx),
+            _dispatcher: dispatcher,
         }
     }
 }

@@ -12,8 +12,7 @@ A machine-readable contact is published at `/.well-known/security.txt` on our si
 ## Scope
 
 - This repository: the fluxpeer **engine, CLI, SDK**, **control/relay/node** servers, and
-  the **GUI clients** (`app/`, `desktop/`).
-- The managed service (**fluxpeer.com**) and its infrastructure — same contact.
+  the **GUI clients** (`fluxpeer-app`, `fluxpeer-desktop`).
 
 ## What we commit to
 

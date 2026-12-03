@@ -6,11 +6,16 @@ use fp_transport::link::LinkAuthenticator;
 use fluxpeer_relay_server::auth::{AuthenticationFailure, ClientAuth};
 use std::time::Duration;
 
-use fluxpeer_relay_server::proto::Frame as RelayFrame;
+use fluxpeer_relay_server::proto::{Error as RelayProtoError, Frame as RelayFrame};
 use fluxpeer_relay_server::server::RELAY_PROTOCOL_VERSION;
 use fp_transport::{TransportReceiver, TransportSender};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::mpsc;
+
+/// Client-side inbound liveness timeout: if the relay sends no frames (not even
+/// a `Pong` in reply to our 3s `Ping`) for this long, tear down and fail over.
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Relay channels are keyed by peer pubkey so ONE relay connection multiplexes
 /// every peer: inbound `(src, payload)`, outbound `(dst, payload)`.
@@ -75,17 +80,25 @@ where
         let mut tmp = [0u8; 4096];
         let mut ka = tokio::time::interval(Duration::from_secs(3));
         ka.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let idle = tokio::time::sleep(RELAY_IDLE_TIMEOUT);
+        tokio::pin!(idle);
         loop {
             tokio::select! {
+                _ = &mut idle => {
+                    tracing::debug!("relay plain-tcp inbound liveness timeout");
+                    return;
+                }
                 _ = ka.tick() => {
-                    if wr.write_all(&RelayFrame::Ping { data: [0u8; 8] }.encode()).await.is_err() {
-                        return;
+                    match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&RelayFrame::Ping { data: [0u8; 8] }.encode())).await {
+                        Ok(Ok(())) => {}
+                        _ => return,
                     }
                 }
                 out = out_rx.recv() => match out {
                     Some((dst, payload)) => {
-                        if wr.write_all(&RelayFrame::SendPacket { dst, payload }.encode()).await.is_err() {
-                            return;
+                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&RelayFrame::SendPacket { dst, payload }.encode())).await {
+                            Ok(Ok(())) => {}
+                            _ => return,
                         }
                     }
                     None => return, // app dropped the sender → shut down
@@ -98,15 +111,24 @@ where
                             match RelayFrame::decode(&buf) {
                                 Ok((RelayFrame::RecvPacket { src, payload }, n)) => {
                                     buf.drain(..n);
+                                    idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
                                     if in_tx.send((src, payload)).await.is_err() {
                                         return;
                                     }
                                 }
                                 Ok((_, n)) => {
                                     buf.drain(..n);
+                                    idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
                                 }
-                                Err(_) => break,
+                                Err(RelayProtoError::ShortBuffer { .. }) => break,
+                                Err(_) => {
+                                    tracing::warn!("relay protocol decode error; reconnecting");
+                                    return;
+                                }
                             }
+                        }
+                        if buf.is_empty() && buf.capacity() > 64 * 1024 {
+                            buf.shrink_to(8 * 1024);
                         }
                     }
                 },
@@ -144,17 +166,32 @@ pub(crate) async fn connect_relay_bonded(
 
     let (in_tx, in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
     let (out_tx, mut out_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
-    // ONE task drives read + write. Any of: a recv/send error, or the app dropping
-    // `out_tx`, ends the task, drops `in_tx`, and closes `in_rx` — the supervisor's
-    // failover signal. The bond handles keepalive/reconnect internally.
+    // ONE task drives read + write + a 3s keepalive Ping (matching `connect_relay`).
+    // The relay server enforces a 20s idle timeout on `serve_bonded_conn` and expects
+    // periodic `RelayFrame::Ping` frames; bond-layer yamux activity does not emit them.
     tokio::spawn(async move {
         let _lease = fluxpeer_relay_server::auth::Lease(identity);
+        let mut ka = tokio::time::interval(Duration::from_secs(3));
+        ka.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let idle = tokio::time::sleep(RELAY_IDLE_TIMEOUT);
+        tokio::pin!(idle);
         loop {
             tokio::select! {
+                _ = &mut idle => {
+                    tracing::debug!("relay bonded inbound liveness timeout");
+                    return;
+                }
+                _ = ka.tick() => {
+                    match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(RelayFrame::Ping { data: [0u8; 8] }.encode())).await {
+                        Ok(Ok(())) => {}
+                        _ => return,
+                    }
+                }
                 out = out_rx.recv() => match out {
                     Some((dst, payload)) => {
-                        if sender.send(RelayFrame::SendPacket { dst, payload }.encode()).await.is_err() {
-                            return;
+                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(RelayFrame::SendPacket { dst, payload }.encode())).await {
+                            Ok(Ok(())) => {}
+                            _ => return,
                         }
                     }
                     None => return, // app dropped the sender → shut down
@@ -162,12 +199,18 @@ pub(crate) async fn connect_relay_bonded(
                 r = receiver.recv() => match r {
                     Err(_) => return,
                     Ok(bytes) => {
-                        // Only RecvPacket carries data; other frames (Pong, etc.) or a
-                        // decode error are ignored.
-                        if let Ok((RelayFrame::RecvPacket { src, payload }, _)) = RelayFrame::decode(&bytes)
-                            && in_tx.send((src, payload)).await.is_err()
-                        {
-                            return;
+                        match RelayFrame::decode(&bytes) {
+                            Ok((RelayFrame::RecvPacket { src, payload }, _)) => {
+                                idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
+                                if in_tx.send((src, payload)).await.is_err() {
+                                    return;
+                                }
+                            }
+                            Ok(_) => {
+                                // Pong or other valid relay control frame refreshes liveness.
+                                idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
+                            }
+                            Err(_) => {}
                         }
                     }
                 },
@@ -328,9 +371,9 @@ pub(crate) async fn relay_supervisor(
                 tracing::warn!(addr = %t.addr, error = %e, "relay dial failed; trying next");
                 if let Some(cache) = &carriers {
                     cache.failed_addresses([t.addr.ip()]);
-                    if cache.cache_only() && cache.diagnostic().is_some() { retry_delay = (retry_delay * 2).min(Duration::from_secs(30)); }
                 }
                 let delay = auth_backoff.failed(&e).max(retry_delay);
+                retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {},
                     _ = app_in_tx.closed() => return,

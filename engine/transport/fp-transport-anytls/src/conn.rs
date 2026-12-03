@@ -89,8 +89,8 @@ fn spawn_yamux_driver(
                         Poll::Ready(Action::Continue)
                     }
                     Poll::Ready(None) => {
-                        // Channel closed, no more open requests expected
-                        Poll::Pending
+                        // Channel closed, ManagedConnection dropped — exit driver
+                        Poll::Ready(Action::YamuxClosed)
                     }
                     Poll::Pending => {
                         // Both are pending — wake when either has progress
@@ -104,12 +104,12 @@ fn spawn_yamux_driver(
                 Action::Continue => continue,
                 Action::YamuxError(e) => {
                     tracing::error!(id, "yamux error: {}", e);
-                    health.record_failure();
+                    health.mark_dead();
                     break;
                 }
                 Action::YamuxClosed => {
                     tracing::debug!(id, "yamux connection closed");
-                    health.record_failure();
+                    health.mark_dead();
                     break;
                 }
             }
@@ -130,6 +130,13 @@ pub struct ManagedConnection {
     pub health: Arc<ConnHealth>,
     open_tx: tokio::sync::mpsc::Sender<OpenStreamReq>,
     _driver: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ManagedConnection {
+    fn drop(&mut self) {
+        self.health.mark_dead();
+        self._driver.abort();
+    }
 }
 
 /// Server-side accepted connection
@@ -172,7 +179,10 @@ impl ManagedConnection {
 
         // Protect-before-connect so this link egresses the real interface, not the
         // VPN tun, when running under a mobile VpnService (no-op on desktop/server).
-        let tcp = fp_transport::connect_tcp(addr).await.map_err(fp_transport::Error::IO)?;
+        let tcp = tokio::time::timeout(config.bond_join_timeout, fp_transport::connect_tcp(addr))
+            .await
+            .map_err(|_| fp_transport::Error::IO(std::io::Error::new(std::io::ErrorKind::TimedOut, "anytls connect timeout")))?
+            .map_err(fp_transport::Error::IO)?;
         tcp.set_nodelay(true).map_err(fp_transport::Error::IO)?;
 
         // Set TCP keepalive via socket2
@@ -188,9 +198,9 @@ impl ManagedConnection {
 
         let server_name = ServerName::try_from(config.server_name.clone())
             .map_err(|e| fp_transport::Error::UnexpectedResult(format!("invalid SNI: {}", e)))?;
-        let mut tls_stream = tls_connector
-            .connect(server_name, tcp)
+        let mut tls_stream = tokio::time::timeout(config.bond_join_timeout, tls_connector.connect(server_name, tcp))
             .await
+            .map_err(|_| fp_transport::Error::UnexpectedResult("TLS handshake timeout".into()))?
             .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS failed: {}", e)))?;
 
         let password_hash = hash_password(&config.password);

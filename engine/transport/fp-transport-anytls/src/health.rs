@@ -1,6 +1,6 @@
 use crate::config::AnytlsConfig;
 use portable_atomic::AtomicU64;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::Mutex;
 
@@ -27,6 +27,7 @@ pub struct ConnHealth {
     active_streams: AtomicU32,
     total_bytes: AtomicU64,
     weight: AtomicU32,
+    dead: AtomicBool,
     consecutive_failures: AtomicU32,
     last_ping: Mutex<Instant>,
     ping_sent_at: Mutex<Option<Instant>>,
@@ -51,6 +52,7 @@ impl ConnHealth {
             active_streams: AtomicU32::new(0),
             total_bytes: AtomicU64::new(0),
             weight: AtomicU32::new(100),
+            dead: AtomicBool::new(false),
             consecutive_failures: AtomicU32::new(0),
             last_ping: Mutex::new(Instant::now()),
             ping_sent_at: Mutex::new(None),
@@ -78,6 +80,9 @@ impl ConnHealth {
     }
 
     pub fn record_rtt(&self, rtt_us: u64) {
+        if self.dead.load(Ordering::Relaxed) {
+            return;
+        }
         let old = self.rtt_us.load(Ordering::Relaxed);
         let v = if old == 0 {
             rtt_us
@@ -148,8 +153,15 @@ impl ConnHealth {
     pub fn weight(&self) -> u32 {
         self.weight.load(Ordering::Relaxed)
     }
+    /// Permanently mark this connection dead (e.g. reader/writer/yamux exited).
+    /// Prevents `record_rtt()` from resurrecting a closed link.
+    pub fn mark_dead(&self) {
+        self.dead.store(true, Ordering::Relaxed);
+        self.weight.store(0, Ordering::Relaxed);
+    }
+
     pub fn is_dead(&self) -> bool {
-        self.weight.load(Ordering::Relaxed) == 0
+        self.dead.load(Ordering::Relaxed) || self.weight.load(Ordering::Relaxed) == 0
     }
     pub fn rtt_ms(&self) -> u64 {
         self.rtt_us.load(Ordering::Relaxed) / 1000

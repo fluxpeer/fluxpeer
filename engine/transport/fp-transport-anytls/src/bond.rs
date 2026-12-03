@@ -35,7 +35,7 @@ pub struct BondGroup {
     recv_rx: Mutex<tokio::sync::mpsc::Receiver<Vec<u8>>>,
     recv_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     closed: AtomicBool,
-    close_notify: Notify,
+    close_notify: Arc<Notify>,
     /// Fired when any bond reader task exits unexpectedly. The background
     /// health-check loop awaits this to trigger immediate replenishment
     /// instead of waiting for the next interval tick. Added 2026-05-20 after
@@ -59,7 +59,7 @@ impl BondGroup {
             recv_rx: Mutex::new(rx),
             recv_tx: tx,
             closed: AtomicBool::new(false),
-            close_notify: Notify::new(),
+            close_notify: Arc::new(Notify::new()),
             reader_dead_notify: Arc::new(Notify::new()),
         })
     }
@@ -106,12 +106,16 @@ impl BondGroup {
                 health_w.add_bytes(batch);
                 health_w.touch_activity();
             }
-            health_w.record_failure();
+            health_w.mark_dead();
         });
-        self.links.write().await.push(Link {
-            health: health.clone(),
-            tx,
-        });
+        {
+            let mut links = self.links.write().await;
+            links.retain(|l| !l.health.is_dead() && !l.tx.is_closed());
+            links.push(Link {
+                health: health.clone(),
+                tx,
+            });
+        }
 
         // Spawn reader: pushes received packets into shared channel
         let tx = self.recv_tx.clone();
@@ -135,7 +139,7 @@ impl BondGroup {
                     }
                     Err(e) => {
                         tracing::warn!(conn_id, "Bond reader ended: {}", e);
-                        health_for_reader.record_failure();
+                        health_for_reader.mark_dead();
                         // Wake the health-check loop so it can replenish
                         // immediately, instead of waiting for the next tick.
                         reader_dead_notify.notify_one();
@@ -170,7 +174,11 @@ impl BondGroup {
             }
             match link.tx.try_send(pkt) {
                 Ok(()) => return Ok(()),
-                Err(TrySendError::Full(p)) | Err(TrySendError::Closed(p)) => pkt = p,
+                Err(TrySendError::Full(p)) => pkt = p,
+                Err(TrySendError::Closed(p)) => {
+                    link.health.mark_dead();
+                    pkt = p;
+                }
             }
         }
         Err(fp_transport::Error::UnexpectedResult(
@@ -196,6 +204,10 @@ impl BondGroup {
         let links = self.links.read().await;
         links.iter().filter(|l| !l.health.is_dead()).count()
     }
+
+    pub async fn prune_dead(&self) {
+        self.links.write().await.retain(|l| !l.health.is_dead() && !l.tx.is_closed());
+    }
 }
 
 // ── BondedSender / BondedReceiver implement TransportSender / TransportReceiver ──
@@ -205,7 +217,9 @@ pub struct BondedSender {
 }
 
 impl Drop for BondedSender {
-    fn drop(&mut self) { if let Some(session) = self.group.link_session.read().as_ref() { session.invalidate(); } }
+    fn drop(&mut self) {
+        self.group.close();
+    }
 }
 #[async_trait::async_trait]
 impl fp_transport::TransportSender for BondedSender {
@@ -281,22 +295,23 @@ pub async fn build_client_bond(
         n
     );
 
-    // Background: health check + reconnect dead connections
-    let group_for_bg = group.clone();
+    // Background: health check + reconnect dead connections (weak ref so dropping
+    // sender+receiver never leaks a zombie reconnect loop).
+    let group_weak = Arc::downgrade(&group);
     let config_for_bg = config.clone();
     let tls_for_bg = tls_connector.clone();
     let mut next_id = n;
     // Keep managed connections alive (their drivers need to stay running)
     let managed = Arc::new(RwLock::new(conns));
     let managed_for_bg = managed.clone();
-    let group_for_bg_task = group.clone();
+    let close_notify = group.close_notify.clone();
 
     let reader_dead_notify = group.reader_dead_notify.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(config_for_bg.health_check_interval);
         loop {
             tokio::select! {
-                _ = group_for_bg_task.close_notify.notified() => {
+                _ = close_notify.notified() => {
                     break;
                 }
                 _ = reader_dead_notify.notified() => {
@@ -307,28 +322,26 @@ pub async fn build_client_bond(
                 _ = interval.tick() => {}
             }
 
-            if group_for_bg_task.is_closed() || !group_for_bg_task.auth_active() {
+            let Some(group_for_bg) = group_weak.upgrade() else {
+                break;
+            };
+            if group_for_bg.is_closed() || !group_for_bg.auth_active() {
                 break;
             }
 
-            // Ping all managed connections
+            // Prune dead connections first (Drop aborts yamux driver & closes socket FD)
             {
-                let conns = managed_for_bg.read().await;
-                for conn in conns.iter() {
-                    let _ = conn.ping(config_for_bg.health_check_timeout).await;
-                }
+                let mut conns = managed_for_bg.write().await;
+                conns.retain(|c| !c.health.is_dead());
             }
+            group_for_bg.prune_dead().await;
 
-            // Log stale connections (dead + no activity for 90s)
+            // Ping all alive managed connections
             {
                 let conns = managed_for_bg.read().await;
                 for conn in conns.iter() {
-                    if conn.health.is_stale(90) {
-                        tracing::info!(
-                            conn_id = conn.id,
-                            last_activity = conn.health.last_activity_secs(),
-                            "Stale connection detected (dead + inactive >90s)"
-                        );
+                    if !conn.health.is_dead() {
+                        let _ = conn.ping(config_for_bg.health_check_timeout).await;
                     }
                 }
             }

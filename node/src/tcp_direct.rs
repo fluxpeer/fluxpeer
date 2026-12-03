@@ -7,7 +7,9 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
 
-/// TCP-direct channel facts the main loop needs: inbound `(peer pubkey, wg)` and
+const TCP_DIRECT_WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+const TCP_DIRECT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_TCP_DIRECT_INBOUND: usize = 256;
 /// connection up/down `(peer pubkey, Some(out) | None)`.
 pub(crate) type TcpIn = mpsc::Receiver<([u8; 32], Vec<u8>)>;
 // Connection up/down carries a per-connection generation so a dropped *old*
@@ -48,7 +50,7 @@ pub(crate) async fn frame_pump<S>(
                 if idle_ticks >= 3 {
                     return; // ~9s with no inbound — connection black-holed
                 }
-                if wr.write_all(&0u32.to_be_bytes()).await.is_err() {
+                if !matches!(tokio::time::timeout(TCP_DIRECT_WRITE_TIMEOUT, wr.write_all(&0u32.to_be_bytes())).await, Ok(Ok(()))) {
                     return;
                 }
             }
@@ -56,7 +58,7 @@ pub(crate) async fn frame_pump<S>(
                 Some(pkt) => {
                     let mut frame = (pkt.len() as u32).to_be_bytes().to_vec();
                     frame.extend_from_slice(&pkt);
-                    if wr.write_all(&frame).await.is_err() {
+                    if !matches!(tokio::time::timeout(TCP_DIRECT_WRITE_TIMEOUT, wr.write_all(&frame)).await, Ok(Ok(()))) {
                         return;
                     }
                 }
@@ -107,9 +109,25 @@ pub(crate) async fn tcp_direct_manager(
     // Accept loop: a peer dialed us; read its pubkey, then pump.
     if let Ok(listener) = TcpListener::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, listen_port))).await {
         let (in_tx, conn_tx, gctr) = (in_tx.clone(), conn_tx.clone(), gctr.clone());
+        let inbound_limit = std::sync::Arc::new(tokio::sync::Semaphore::new(MAX_TCP_DIRECT_INBOUND));
         tokio::spawn(async move {
+            let mut backoff = Duration::from_millis(100);
             loop {
-                let Ok((mut stream, _)) = listener.accept().await else {
+                let (mut stream, _) = match listener.accept().await {
+                    Ok(v) => {
+                        backoff = Duration::from_millis(100);
+                        v
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, ?backoff, "tcp-direct accept error; backing off");
+                        tokio::time::sleep(backoff).await;
+                        backoff = (backoff * 2).min(Duration::from_secs(1));
+                        continue;
+                    }
+                };
+                let Ok(permit) = inbound_limit.clone().try_acquire_owned() else {
+                    tracing::warn!("tcp-direct inbound limit reached; dropping connection");
+                    drop(stream);
                     continue;
                 };
                 // Mobile: exclude this accepted socket from the VPN tun so our
@@ -121,8 +139,12 @@ pub(crate) async fn tcp_direct_manager(
                 }
                 let (in_tx, conn_tx, gctr) = (in_tx.clone(), conn_tx.clone(), gctr.clone());
                 tokio::spawn(async move {
+                    let _permit = permit;
                     let mut pk = [0u8; 32];
-                    if stream.read_exact(&mut pk).await.is_err() {
+                    if !matches!(tokio::time::timeout(TCP_DIRECT_HANDSHAKE_TIMEOUT, stream.read_exact(&mut pk)).await, Ok(Ok(_))) {
+                        return;
+                    }
+                    if pk == [0u8; 32] {
                         return;
                     }
                     stream.set_nodelay(true).ok();

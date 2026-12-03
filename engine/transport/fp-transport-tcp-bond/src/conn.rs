@@ -48,9 +48,17 @@ fn spawn_yamux_driver(
             // Now poll: either a new open request arrives, or an inbound stream, or connection closes
             tokio::select! {
                 biased;
-                Some(reply_tx) = open_rx.recv() => {
-                    let result = poll_fn(|cx| conn.poll_new_outbound(cx)).await;
-                    let _ = reply_tx.send(result);
+                req = open_rx.recv() => {
+                    match req {
+                        Some(reply_tx) => {
+                            let result = poll_fn(|cx| conn.poll_new_outbound(cx)).await;
+                            let _ = reply_tx.send(result);
+                        }
+                        None => {
+                            health.mark_dead();
+                            break;
+                        }
+                    }
                 }
                 result = poll_fn(|cx| conn.poll_next_inbound(cx)) => {
                     match result {
@@ -59,12 +67,12 @@ fn spawn_yamux_driver(
                         }
                         Some(Err(e)) => {
                             tracing::error!(id, "yamux error: {}", e);
-                            health.record_failure();
+                            health.mark_dead();
                             break;
                         }
                         None => {
                             tracing::debug!(id, "yamux connection closed");
-                            health.record_failure();
+                            health.mark_dead();
                             break;
                         }
                     }
@@ -81,6 +89,13 @@ pub struct ManagedConnection {
     pub health: Arc<ConnHealth>,
     open_tx: tokio::sync::mpsc::Sender<OpenStreamReq>,
     _driver: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for ManagedConnection {
+    fn drop(&mut self) {
+        self.health.mark_dead();
+        self._driver.abort();
+    }
 }
 
 /// Server-side accepted connection
@@ -113,7 +128,10 @@ impl ManagedConnection {
 
         // Protect-before-connect so this link egresses the real interface, not the
         // VPN tun, when running under a mobile VpnService (no-op on desktop/server).
-        let tcp = fp_transport::connect_tcp(addr).await.map_err(fp_transport::Error::IO)?;
+        let tcp = tokio::time::timeout(config.bond_join_timeout, fp_transport::connect_tcp(addr))
+            .await
+            .map_err(|_| fp_transport::Error::IO(std::io::Error::new(std::io::ErrorKind::TimedOut, "tcp-bond connect timeout")))?
+            .map_err(fp_transport::Error::IO)?;
         tcp.set_nodelay(true).map_err(fp_transport::Error::IO)?;
 
         // Set TCP keepalive via socket2

@@ -4,7 +4,6 @@ info:
   version: "1"
   description: >
     Open coordination-plane API. Versioned under /api/v1.
-    No billing — that is the closed fluxpeer.com cloud.
     This schema covers the core endpoints; some admin/stats routes are omitted.
   license:
     name: BSD-3-Clause

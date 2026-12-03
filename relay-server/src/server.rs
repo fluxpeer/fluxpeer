@@ -16,6 +16,8 @@ use std::time::{Duration, Instant};
 /// otherwise leaves the read blocked forever, pinning a stale pubkey registration so
 /// returning frames queue to a dead socket. 20s tolerates ~6 missed keepalives.
 const PLAIN_TCP_IDLE_TIMEOUT: Duration = Duration::from_secs(20);
+const RELAY_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
+const DEFAULT_MAX_CONNECTIONS: usize = 4096;
 
 use fp_transport_tcp_bond::TcpBondConnector;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -86,6 +88,7 @@ pub struct RelayServer {
     cfg: Config,
     auth: Arc<dyn Auth>,
     link_auth: Arc<crate::auth::ServerAuth>,
+    conn_limit: Arc<tokio::sync::Semaphore>,
 }
 
 impl RelayServer {
@@ -95,6 +98,7 @@ impl RelayServer {
             cfg,
             auth,
             link_auth: Arc::new(crate::auth::ServerAuth::new(secret)),
+            conn_limit: Arc::new(tokio::sync::Semaphore::new(DEFAULT_MAX_CONNECTIONS)),
         }
     }
 
@@ -102,17 +106,35 @@ impl RelayServer {
         &self.hub
     }
 
-    /// TCP accept loop: one task per connection. Runs until `listener` errors.
+    /// TCP accept loop: one task per connection. Survives transient OS accept errors.
     pub async fn serve(self: Arc<Self>, listener: TcpListener) -> std::io::Result<()> {
         tracing::info!(
             version = self.cfg.protocol_version,
             "relay-server accepting connections"
         );
+        let mut backoff = Duration::from_millis(100);
         loop {
-            let (stream, peer) = listener.accept().await?;
+            let (stream, peer) = match listener.accept().await {
+                Ok(v) => {
+                    backoff = Duration::from_millis(100);
+                    v
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, ?backoff, "relay-server accept error; backing off");
+                    tokio::time::sleep(backoff).await;
+                    backoff = (backoff * 2).min(Duration::from_secs(1));
+                    continue;
+                }
+            };
             let _ = stream.set_nodelay(true);
+            let Ok(permit) = self.conn_limit.clone().try_acquire_owned() else {
+                tracing::warn!(%peer, "relay connection limit reached; rejecting");
+                drop(stream);
+                continue;
+            };
             let this = self.clone();
             tokio::spawn(async move {
+                let _permit = permit;
                 if let Err(e) = this.serve_conn(stream).await {
                     tracing::debug!(%peer, error = %e, "relay connection ended");
                 }
@@ -141,8 +163,13 @@ impl RelayServer {
         loop {
             match listener.accept(&mut closer).await {
                 Ok(resp) => {
+                    let Ok(permit) = self.conn_limit.clone().try_acquire_owned() else {
+                        tracing::warn!("relay connection limit reached; rejecting anytls");
+                        continue;
+                    };
                     let this = self.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) = this.serve_bonded_conn(resp).await {
                             tracing::debug!(error = %e, "anytls relay connection ended");
                         }
@@ -176,8 +203,13 @@ impl RelayServer {
         loop {
             match listener.accept(&mut closer).await {
                 Ok(resp) => {
+                    let Ok(permit) = self.conn_limit.clone().try_acquire_owned() else {
+                        tracing::warn!("relay connection limit reached; rejecting tcp-bond");
+                        continue;
+                    };
                     let this = self.clone();
                     tokio::spawn(async move {
+                        let _permit = permit;
                         if let Err(e) = this.serve_bonded_conn(resp).await {
                             tracing::debug!(error = %e, "tcp-bond relay connection ended");
                         }
@@ -236,27 +268,31 @@ impl RelayServer {
         let mut bucket = TokenBucket::new(self.cfg.rate_per_sec, self.cfg.burst, Instant::now());
 
         // 4. Pump: interleave outbound delivery and inbound routing.
+        // Pin the idle sleep outside the loop so outbound traffic never resets it.
+        let idle = tokio::time::sleep(PLAIN_TCP_IDLE_TIMEOUT);
+        tokio::pin!(idle);
         let reason = loop {
             tokio::select! {
+                _ = &mut idle => break "idle timeout",
                 outbound = out_rx.recv() => match outbound {
                     Some(frame) => {
-                        if sender.send(frame.encode()).await.is_err() {
-                            break "write failed";
+                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(frame.encode())).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break "write failed",
+                            Err(_) => break "write timeout",
                         }
                     }
                     None => break "outbound closed",
                 },
-                inbound = tokio::time::timeout(PLAIN_TCP_IDLE_TIMEOUT, receiver.recv()) => match inbound {
-                    Ok(Ok(bytes)) => match Frame::decode(&bytes) {
-                        Ok((frame, _)) => self.handle_inbound(pubkey, frame, &self_tx, &mut bucket),
+                inbound = receiver.recv() => match inbound {
+                    Ok(bytes) => match Frame::decode(&bytes) {
+                        Ok((frame, _)) => {
+                            idle.as_mut().reset(tokio::time::Instant::now() + PLAIN_TCP_IDLE_TIMEOUT);
+                            self.handle_inbound(pubkey, frame, &self_tx, &mut bucket);
+                        }
                         Err(_) => break "protocol error",
                     },
-                    Ok(Err(_)) => break "client closed",
-                    // No frame (not even a 3s keepalive Ping) for the idle window: a
-                    // silently-dead bonded peer (dropped NAT mapping / force-kill) that
-                    // the bond layer never surfaces as an error. Drop it so its hub
-                    // registration is freed instead of black-holing traffic (finding 2).
-                    Err(_) => break "idle timeout",
+                    Err(_) => break "client closed",
                 },
             }
         };
@@ -309,23 +345,29 @@ impl RelayServer {
         let mut bucket = TokenBucket::new(self.cfg.rate_per_sec, self.cfg.burst, Instant::now());
 
         // 4. Pump: interleave outbound delivery and inbound routing.
+        // Pin the idle sleep outside the loop so outbound traffic never resets it.
+        let idle = tokio::time::sleep(PLAIN_TCP_IDLE_TIMEOUT);
+        tokio::pin!(idle);
         let reason = loop {
             tokio::select! {
+                _ = &mut idle => break "idle timeout",
                 outbound = out_rx.recv() => match outbound {
                     Some(frame) => {
-                        if wr.write_all(&frame.encode()).await.is_err() {
-                            break "write failed";
+                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&frame.encode())).await {
+                            Ok(Ok(())) => {}
+                            Ok(Err(_)) => break "write failed",
+                            Err(_) => break "write timeout",
                         }
                     }
                     None => break "outbound closed",
                 },
-                inbound = tokio::time::timeout(PLAIN_TCP_IDLE_TIMEOUT, reader.next_frame()) => match inbound {
-                    Ok(Ok(Some(frame))) => self.handle_inbound(pubkey, frame, &self_tx, &mut bucket),
-                    Ok(Ok(None)) => break "client closed",
-                    Ok(Err(_)) => break "protocol/io error",
-                    // No frame (not even a keepalive Ping) for the idle window → the
-                    // client is gone/half-open; drop it so its registration is freed.
-                    Err(_) => break "idle timeout",
+                inbound = reader.next_frame() => match inbound {
+                    Ok(Some(frame)) => {
+                        idle.as_mut().reset(tokio::time::Instant::now() + PLAIN_TCP_IDLE_TIMEOUT);
+                        self.handle_inbound(pubkey, frame, &self_tx, &mut bucket);
+                    }
+                    Ok(None) => break "client closed",
+                    Err(_) => break "protocol/io error",
                 },
             }
         };
@@ -353,6 +395,9 @@ impl RelayServer {
                 }
             }
             Frame::Ping { data } => {
+                if !bucket.allow(Instant::now()) {
+                    return;
+                }
                 let _ = self_tx.try_send(Frame::Pong { data });
             }
             // Pong (RTT tracking later), repeated ClientInfo, or server-only frames: ignore.

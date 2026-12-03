@@ -14,7 +14,7 @@ use crate::conn::ManagedConnection;
 use crate::health::{BondHealthSummary, ConnHealth};
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::sync::{Mutex, RwLock};
@@ -40,13 +40,29 @@ pub struct BondGroup {
     recv_tx: tokio::sync::mpsc::Sender<Vec<u8>>,
     /// Round-robin cursor for spraying frames across links.
     spray: AtomicUsize,
+    closed: AtomicBool,
 }
 
 impl Drop for BondGroup {
-    fn drop(&mut self) { if let Some(session) = self.link_session.get_mut().as_ref() { session.invalidate(); } }
+    fn drop(&mut self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(session) = self.link_session.get_mut().as_ref() {
+            session.invalidate();
+        }
+    }
 }
 impl BondGroup {
     fn auth_active(&self) -> bool { self.link_session.read().as_ref().is_none_or(|s| s.active()) }
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        if let Some(session) = self.link_session.read().as_ref() {
+            session.invalidate();
+        }
+    }
+    pub fn is_closed(&self) -> bool { self.closed.load(Ordering::Acquire) }
+    pub async fn prune_dead(&self) {
+        self.links.write().await.retain(|l| !l.health.is_dead() && !l.tx.is_closed());
+    }
 
     pub fn new(bond_id: [u8; 16]) -> Arc<Self> {
         let (tx, rx) = tokio::sync::mpsc::channel(4096);
@@ -57,6 +73,7 @@ impl BondGroup {
             recv_rx: Mutex::new(rx),
             recv_tx: tx,
             spray: AtomicUsize::new(0),
+            closed: AtomicBool::new(false),
         })
     }
 
@@ -99,14 +116,18 @@ impl BondGroup {
                 health_w.add_bytes(batch);
                 health_w.touch_activity();
             }
-            health_w.record_failure();
+            health_w.mark_dead();
             tracing::debug!(conn_id, "Bond send task ended");
         });
 
-        self.links.write().await.push(Link {
-            health: health.clone(),
-            tx,
-        });
+        {
+            let mut links = self.links.write().await;
+            links.retain(|l| !l.health.is_dead() && !l.tx.is_closed());
+            links.push(Link {
+                health: health.clone(),
+                tx,
+            });
+        }
 
         // Reader: pushes received packets into the shared channel.
         let rtx = self.recv_tx.clone();
@@ -129,7 +150,7 @@ impl BondGroup {
                     }
                     Err(e) => {
                         tracing::debug!(conn_id, "Bond reader ended: {}", e);
-                        health_r.record_failure();
+                        health_r.mark_dead();
                         break;
                     }
                 }
@@ -159,7 +180,11 @@ impl BondGroup {
                 Ok(()) => return Ok(()),
                 // This link is backed up or its send task is gone — try the next,
                 // reclaiming the packet (try_send hands it back on failure).
-                Err(TrySendError::Full(p)) | Err(TrySendError::Closed(p)) => pkt = p,
+                Err(TrySendError::Full(p)) => pkt = p,
+                Err(TrySendError::Closed(p)) => {
+                    link.health.mark_dead();
+                    pkt = p;
+                }
             }
         }
         Err(fp_transport::Error::UnexpectedResult(
@@ -224,7 +249,9 @@ pub struct BondedSender {
 }
 
 impl Drop for BondedSender {
-    fn drop(&mut self) { if let Some(session) = self.group.link_session.read().as_ref() { session.invalidate(); } }
+    fn drop(&mut self) {
+        self.group.close();
+    }
 }
 #[async_trait::async_trait]
 impl fp_transport::TransportSender for BondedSender {
@@ -305,8 +332,9 @@ pub async fn build_client_bond(
         n
     );
 
-    // Background: health check + reconnect dead connections
-    let group_for_bg = group.clone();
+    // Background: health check + reconnect dead connections (weak ref so dropping
+    // sender+receiver never leaks a zombie reconnect loop).
+    let group_weak = Arc::downgrade(&group);
     let config_for_bg = config.clone();
     let mut next_id = n;
     // Keep managed connections alive (their drivers need to stay running)
@@ -317,26 +345,26 @@ pub async fn build_client_bond(
         let mut interval = tokio::time::interval(config_for_bg.health_check_interval);
         loop {
             interval.tick().await;
-            if !group_for_bg.auth_active() { break; }
-
-            // Ping all managed connections
-            {
-                let conns = managed_for_bg.read().await;
-                for conn in conns.iter() {
-                    let _ = conn.ping(config_for_bg.health_check_timeout).await;
-                }
+            let Some(group_for_bg) = group_weak.upgrade() else {
+                break;
+            };
+            if group_for_bg.is_closed() || !group_for_bg.auth_active() {
+                break;
             }
 
-            // Log stale connections (dead + no activity for 90s)
+            // Prune dead connections (Drop aborts yamux driver & closes socket FD)
+            {
+                let mut conns = managed_for_bg.write().await;
+                conns.retain(|c| !c.health.is_dead());
+            }
+            group_for_bg.prune_dead().await;
+
+            // Ping all alive managed connections
             {
                 let conns = managed_for_bg.read().await;
                 for conn in conns.iter() {
-                    if conn.health.is_stale(90) {
-                        tracing::info!(
-                            conn_id = conn.id,
-                            last_activity = conn.health.last_activity_secs(),
-                            "Stale connection detected (dead + inactive >90s)"
-                        );
+                    if !conn.health.is_dead() {
+                        let _ = conn.ping(config_for_bg.health_check_timeout).await;
                     }
                 }
             }
