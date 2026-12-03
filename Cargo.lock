@@ -891,7 +891,7 @@ dependencies = [
 
 [[package]]
 name = "fluxpeer"
-version = "0.9.0-beta.2"
+version = "0.9.0-beta.3"
 dependencies = [
  "anyhow",
  "clap",
@@ -899,6 +899,11 @@ dependencies = [
  "fluxpeer-control-server",
  "fluxpeer-node",
  "fluxpeer-relay-server",
+ "hex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2",
  "tempfile",
  "tokio",
  "tracing-subscriber",
@@ -906,7 +911,7 @@ dependencies = [
 
 [[package]]
 name = "fluxpeer-cli"
-version = "0.9.0-beta.2"
+version = "0.9.0-beta.3"
 dependencies = [
  "anyhow",
  "axum",
@@ -920,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "fluxpeer-control-server"
-version = "0.9.0-beta.2"
+version = "0.9.0-beta.3"
 dependencies = [
  "argon2",
  "axum",
@@ -947,7 +952,7 @@ dependencies = [
 
 [[package]]
 name = "fluxpeer-node"
-version = "0.9.0-beta.2"
+version = "0.9.0-beta.3"
 dependencies = [
  "anyhow",
  "arc-swap",
@@ -984,7 +989,7 @@ dependencies = [
 
 [[package]]
 name = "fluxpeer-relay-server"
-version = "0.9.0-beta.2"
+version = "0.9.0-beta.3"
 dependencies = [
  "async-trait",
  "blake2",
@@ -1011,7 +1016,7 @@ dependencies = [
 
 [[package]]
 name = "fluxpeer-sdk"
-version = "0.9.0-beta.2"
+version = "0.9.0-beta.3"
 dependencies = [
  "anyhow",
  "base64",
