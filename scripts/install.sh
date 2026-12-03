@@ -11,6 +11,8 @@
 #   --service                Install and enable systemd (Linux) or launchd (macOS) daemon
 #   --join <token>           Enroll with an invite token (fp://join/...) and start service
 #   --name <label>           Device name when used with --join
+#   --uninstall              Stop/remove system service and delete the fluxpeer binary
+#   --purge                  With --uninstall, also delete /etc/fluxpeer and local cache
 #   --dry-run                Resolve target/URL/SHA256 and exit without modifying disk
 #   -h, --help               Show this help
 
@@ -24,6 +26,8 @@ INSTALL_DIR=""
 INSTALL_SERVICE=0
 JOIN_TOKEN=""
 DEVICE_NAME=""
+UNINSTALL=0
+PURGE=0
 DRY_RUN=0
 
 log()  { printf '[fluxpeer] %s\n' "$*"; }
@@ -41,9 +45,11 @@ while [ "$#" -gt 0 ]; do
     --version)  VERSION="${2:?--version requires a value}"; shift 2 ;;
     --dir)      INSTALL_DIR="${2:?--dir requires a value}"; shift 2 ;;
     --service)  INSTALL_SERVICE=1; shift ;;
-    --join)     JOIN_TOKEN="${2:?--join requires a value}"; INSTALL_SERVICE=1; shift 2 ;;
-    --name)     DEVICE_NAME="${2:?--name requires a value}"; shift 2 ;;
-    --dry-run)  DRY_RUN=1; shift ;;
+    --join)      JOIN_TOKEN="${2:?--join requires a value}"; INSTALL_SERVICE=1; shift 2 ;;
+    --name)      DEVICE_NAME="${2:?--name requires a value}"; shift 2 ;;
+    --uninstall) UNINSTALL=1; shift ;;
+    --purge)     PURGE=1; shift ;;
+    --dry-run)   DRY_RUN=1; shift ;;
     -h|--help)  usage ;;
     *)          die "Unknown option: $1 (try --help)" ;;
   esac
@@ -147,6 +153,50 @@ PY
     ' "$manifest"
   fi
 }
+
+if [ "$UNINSTALL" -eq 1 ]; then
+  log "Uninstalling fluxpeer..."
+  if [ "$(uname -s)" = "Linux" ] && command -v systemctl >/dev/null 2>&1 && [ -f /etc/systemd/system/fluxpeer.service ]; then
+    [ "$DRY_RUN" -eq 1 ] && log "[dry-run] systemctl disable --now fluxpeer.service && rm /etc/systemd/system/fluxpeer.service" || {
+      systemctl disable --now fluxpeer.service 2>/dev/null || true
+      rm -f /etc/systemd/system/fluxpeer.service
+      systemctl daemon-reload 2>/dev/null || true
+      log "Removed systemd service fluxpeer.service"
+    }
+  elif [ "$(uname -s)" = "Darwin" ] && [ -f /Library/LaunchDaemons/org.fluxpeer.daemon.plist ]; then
+    [ "$DRY_RUN" -eq 1 ] && log "[dry-run] launchctl bootout system/org.fluxpeer.daemon && rm /Library/LaunchDaemons/org.fluxpeer.daemon.plist" || {
+      launchctl bootout system/org.fluxpeer.daemon 2>/dev/null || true
+      rm -f /Library/LaunchDaemons/org.fluxpeer.daemon.plist
+      log "Removed launchd service org.fluxpeer.daemon"
+    }
+  fi
+
+  for candidate in "${INSTALL_DIR}/fluxpeer" /usr/local/bin/fluxpeer /usr/bin/fluxpeer "${HOME}/.local/bin/fluxpeer"; do
+    if [ -n "$candidate" ] && [ -f "$candidate" ]; then
+      if [ "$DRY_RUN" -eq 1 ]; then
+        log "[dry-run] rm -f $candidate"
+      else
+        rm -f "$candidate" && log "Removed $candidate"
+      fi
+    fi
+  done
+
+  if [ "$PURGE" -eq 1 ]; then
+    for d in /etc/fluxpeer /tmp/fluxpeer "${XDG_CACHE_HOME:-${HOME}/.cache}/fluxpeer"; do
+      if [ -e "$d" ]; then
+        if [ "$DRY_RUN" -eq 1 ]; then
+          log "[dry-run] rm -rf $d"
+        else
+          rm -rf "$d" && log "Purged $d"
+        fi
+      fi
+    done
+  else
+    [ -d /etc/fluxpeer ] && log "Preserved /etc/fluxpeer (re-run with --purge to delete configs and keys)"
+  fi
+  log "Uninstall complete."
+  exit 0
+fi
 
 TARGET="$(detect_target)"
 if [ -z "$INSTALL_DIR" ]; then

@@ -5,6 +5,7 @@
 //! standalone `control-server` / `relay-server` / `fp-node` / `fp` bins remain as
 //! thin wrappers over the same libs.
 
+mod uninstall;
 mod update;
 
 use clap::{Parser, Subcommand, ValueEnum};
@@ -75,6 +76,7 @@ enum Cmd {
     },
     /// Show live status of a running node (fluxpeer's `wg show`): per-peer
     /// transport, endpoint, latest handshake, transfer (rx/tx), rtt.
+    #[command(visible_alias = "status")]
     Show {
         /// Interface name (e.g. fp0); omit to auto-detect the running node.
         iface: Option<String>,
@@ -111,6 +113,18 @@ enum Cmd {
         /// Override release manifest URL (default: GitHub meta/releases.json).
         #[arg(long)]
         manifest_url: Option<String>,
+    },
+    /// Stop any managed service and uninstall the `fluxpeer` binary.
+    Uninstall {
+        /// Also remove config directory (/etc/fluxpeer) and local cache.
+        #[arg(long)]
+        purge: bool,
+        /// Show what would be removed without making changes.
+        #[arg(long)]
+        dry_run: bool,
+        /// Config directory to remove when `--purge` is set (default: /etc/fluxpeer).
+        #[arg(long)]
+        config_dir: Option<String>,
     },
     /// Hidden firewall backend self-test hook for task/e2e validation.
     #[command(hide = true)]
@@ -323,6 +337,11 @@ async fn main() -> anyhow::Result<()> {
             force,
             manifest_url,
         } => update::run_update(check, channel, force, manifest_url).await?,
+        Cmd::Uninstall {
+            purge,
+            dry_run,
+            config_dir,
+        } => uninstall::run_uninstall(purge, dry_run, config_dir)?,
         Cmd::UseExit {
             mode,
             iface,

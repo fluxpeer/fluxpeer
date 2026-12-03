@@ -9,6 +9,8 @@ param(
     [string]$InstallDir = "",
     [string]$Join = "",
     [string]$Name = "",
+    [switch]$Uninstall,
+    [switch]$Purge,
     [switch]$DryRun
 )
 
@@ -20,6 +22,33 @@ $Target = "x86_64-pc-windows-msvc"
 if (-not $InstallDir) {
     $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
     $InstallDir = if ($isAdmin) { "$env:ProgramFiles\Fluxpeer" } else { "$env:LOCALAPPDATA\Fluxpeer\bin" }
+}
+
+if ($Uninstall) {
+    Write-Host "[fluxpeer] Uninstalling fluxpeer..."
+    $Candidates = @(
+        (Join-Path $InstallDir "fluxpeer.exe"),
+        "$env:ProgramFiles\Fluxpeer\fluxpeer.exe",
+        "$env:LOCALAPPDATA\Fluxpeer\bin\fluxpeer.exe"
+    ) | Select-Object -Unique
+    foreach ($c in $Candidates) {
+        if (Test-Path $c) {
+            if ($DryRun) { Write-Host "[fluxpeer] [dry-run] Remove $c" }
+            else { Remove-Item -Force $c; Write-Host "[fluxpeer] Removed $c" }
+        }
+    }
+    if ($Purge) {
+        foreach ($d in @("$env:ProgramData\fluxpeer", "$env:LOCALAPPDATA\fluxpeer")) {
+            if (Test-Path $d) {
+                if ($DryRun) { Write-Host "[fluxpeer] [dry-run] Purge $d" }
+                else { Remove-Item -Recurse -Force $d; Write-Host "[fluxpeer] Purged $d" }
+            }
+        }
+    } else {
+        Write-Host "[fluxpeer] Preserved config directory (pass -Purge to delete configs and keys)"
+    }
+    Write-Host "[fluxpeer] Uninstall complete."
+    exit 0
 }
 
 if ($Version) {
