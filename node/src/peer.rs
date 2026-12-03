@@ -343,7 +343,28 @@ pub(crate) async fn handle_wg(
                 // An empty payload is a keepalive — confirms the session, not a real packet.
                 return packet;
             }
-            Err(e) => tracing::debug!(error = ?e, "on_recv"),
+            Err(e) => {
+                tracing::debug!(error = ?e, "on_recv");
+                // Fast responder-restart recovery: if we have not completed a handshake yet
+                // and receive an undecryptable `T_DATA` frame from a known peer (typically
+                // over relay or tcp-direct where frames carry the peer's pubkey), the peer
+                // still holds a pre-restart session. Send a rate-limited handshake INIT so
+                // it re-handshakes in 1 RTT instead of waiting ~30s for its liveness timer.
+                let now = Instant::now();
+                if !peer.handshaked
+                    && !peer
+                        .init_sent_at
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+                    && crate::worker::emit_rekey(peer, udp, force_relay, relay_out, index_map).await
+                {
+                    peer.init_sent_at = Some(now);
+                    tracing::info!(
+                        via,
+                        peer = %hex::encode(&peer.pubkey[..4]),
+                        "received stale data before handshake; triggering fast re-handshake"
+                    );
+                }
+            }
         },
         _ => {}
     }

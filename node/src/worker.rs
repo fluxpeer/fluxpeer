@@ -303,7 +303,7 @@ async fn keepalive_send(
     }
 }
 
-async fn emit_rekey(
+pub(crate) async fn emit_rekey(
     peer: &mut Peer,
     udp: &UdpSocket,
     force_relay: bool,
