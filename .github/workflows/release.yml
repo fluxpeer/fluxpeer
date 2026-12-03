@@ -96,8 +96,9 @@ jobs:
           export NFPM_ARCH="${{ matrix.nfpm_arch }}"
           export NFPM_VERSION="${TAG#v}"
           export NFPM_BIN="target/${{ matrix.target }}/release/fluxpeer"
-          ./nfpm package --config packaging/linux/nfpm.yaml --packager deb --target .
-          ./nfpm package --config packaging/linux/nfpm.yaml --packager rpm --target .
+          envsubst < packaging/linux/nfpm.yaml > nfpm.rendered.yaml
+          ./nfpm package --config nfpm.rendered.yaml --packager deb --target .
+          ./nfpm package --config nfpm.rendered.yaml --packager rpm --target .
 
       - uses: actions/upload-artifact@v4
         with:
