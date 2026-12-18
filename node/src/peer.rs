@@ -310,6 +310,7 @@ pub(crate) async fn accept_init(
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_wg(
     peer: &mut Peer,
+    own_priv: &StaticSecret,
     bytes: &[u8],
     from: Option<SocketAddr>,
     via: &'static str,
@@ -373,14 +374,18 @@ pub(crate) async fn handle_wg(
                     && !peer
                         .init_sent_at
                         .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
-                    && crate::worker::emit_rekey(peer, udp, force_relay, relay_out, index_map).await
                 {
-                    peer.init_sent_at = Some(now);
-                    tracing::info!(
-                        via,
-                        peer = %hex::encode(&peer.pubkey[..4]),
-                        "received stale data before handshake; triggering fast re-handshake"
-                    );
+                    // Adopt the inbound transport first so the fast re-handshake
+                    // replies over the path (e.g. relay) that actually reached us.
+                    set_path(peer, from, via);
+                    if crate::worker::emit_rekey(peer, own_priv, udp, force_relay, relay_out, index_map).await {
+                        peer.init_sent_at = Some(now);
+                        tracing::info!(
+                            via,
+                            peer = %hex::encode(&peer.pubkey[..4]),
+                            "received stale data before handshake; triggering fast re-handshake"
+                        );
+                    }
                 }
             }
         },

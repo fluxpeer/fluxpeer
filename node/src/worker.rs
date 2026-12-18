@@ -318,6 +318,7 @@ async fn keepalive_send(
 
 pub(crate) async fn emit_rekey(
     peer: &mut Peer,
+    own_priv: &StaticSecret,
     udp: &UdpSocket,
     force_relay: bool,
     relay_out: &Option<RelayOut>,
@@ -326,6 +327,18 @@ pub(crate) async fn emit_rekey(
     let mut rbuf = [0u8; 256];
     let init = match peer.raw.rekey_init(&mut rbuf) {
         Ok(i) => i.to_vec(),
+        Err(fp_crypto::Error::MustHandshakeFirst) => {
+            // Fresh or restarted responder peer has an uninitialized RawCryptor
+            // (`data == None`); start an initial handshake instead of failing.
+            let peer_pub = PublicKey::from(peer.pubkey);
+            match peer.raw.init_handshake(own_priv.clone(), peer_pub) {
+                Ok(i) => i,
+                Err(e) => {
+                    tracing::debug!(error = ?e, "init_handshake (demand/rekey)");
+                    return false;
+                }
+            }
+        }
         Err(e) => {
             tracing::debug!(error = ?e, "rekey_init");
             return false;
@@ -333,6 +346,9 @@ pub(crate) async fn emit_rekey(
     };
     if let Some(idx) = le_u32(&init, 4) {
         index_map.insert(idx, peer.pubkey);
+    }
+    if !peer.handshaked {
+        peer.init_packet = Some(init.clone());
     }
     peer.note_rekey(Instant::now());
     send_to_peer(udp, peer, force_relay, relay_out, &init).await;
@@ -440,20 +456,38 @@ impl WorkerState {
             if !peer.handshaked {
                 peer.retries += 1;
                 // Give UDP-direct/disco a fair chance before relay fallback —
-                // 6 ticks (vs 3) tolerates real cross-continent RTT + staggered
-                // node startup, so a reachable WAN path isn't abandoned early.
+                // 6 ticks tolerates real cross-continent RTT + staggered node
+                // startup. Fall back unconditionally at tick 6 even if disco
+                // previously validated, so a peer stuck before handshake never
+                // loops on direct UDP forever.
                 if !self.force_relay
-                    && !peer.disco_validated
                     && !peer.prefer_relay
                     && self.relay_out.as_ref().is_some_and(RelayOut::available)
                     && peer.retries >= 6
                 {
                     peer.prefer_relay = true;
+                    peer.disco_validated = false;
                     tracing::warn!("no direct path; falling back to relay");
                 }
                 if let Some(init) = peer.init_packet.clone() {
                     send_to_peer(&self.udp, peer, self.force_relay, &self.relay_out, &init).await;
                     peer.init_sent_at = Some(now); // measure RTT from the latest send
+                } else if peer.retries >= 8
+                    && !peer
+                        .init_sent_at
+                        .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
+                    && emit_rekey(peer, &self.own_priv, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+                {
+                    // Freshly restarted responder peer: if the remote initiator
+                    // has not reached us within 8s (e.g. it still holds a stale
+                    // pre-restart session), proactively initiate over the current
+                    // path (relay when available) so recovery doesn't wait 120s.
+                    peer.init_sent_at = Some(now);
+                    tracing::info!(
+                        peer = %hex::encode(&peer.pubkey[..4]),
+                        prefer_relay = peer.prefer_relay,
+                        "no handshake from initiator; proactively initiating"
+                    );
                 }
                 continue;
             }
@@ -529,7 +563,7 @@ impl WorkerState {
                 peer.last_recv = Some(now); // grace before the next check
                 peer.last_recv_direct = None; // upgrade needs *new* direct evidence
                 if self.own_pub.as_bytes() < &peer.pubkey
-                    && emit_rekey(peer, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+                    && emit_rekey(peer, &self.own_priv, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
                 {
                     peer.init_sent_at = Some(now);
                 }
@@ -559,7 +593,7 @@ impl WorkerState {
             // CURRENT path, keeping the live session encrypting until the new one
             // is confirmed (handle_handshake_response).
             if rekey_due(peer, self.own_pub.as_bytes(), now, self.relay_out.as_ref().is_some_and(RelayOut::available))
-                && emit_rekey(peer, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+                && emit_rekey(peer, &self.own_priv, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
             {
                 peer.init_sent_at = Some(now);
                 peer.handshake_at = Some(now);
@@ -640,6 +674,7 @@ impl WorkerState {
         let Some(peer) = self.peers.get_mut(pos) else { return; };
         if let Some(pkt) = handle_wg(
             peer,
+            &self.own_priv,
             bytes,
             from,
             via,
@@ -765,7 +800,7 @@ impl WorkerState {
                         );
                         if peer.handshaked
                             && self.own_pub.as_bytes() < &peer.pubkey
-                            && emit_rekey(peer, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+                            && emit_rekey(peer, &self.own_priv, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
                         {
                             peer.init_sent_at = Some(now);
                         } else if !peer.handshaked
@@ -930,7 +965,7 @@ impl WorkerState {
                 peer.last_recv_direct = None;
                 if peer.handshaked
                     && self.own_pub.as_bytes() < &peer.pubkey
-                    && emit_rekey(peer, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+                    && emit_rekey(peer, &self.own_priv, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
                 {
                     peer.init_sent_at = Some(now);
                 }
@@ -969,7 +1004,7 @@ impl WorkerState {
             if !peer
                 .init_sent_at
                 .is_some_and(|t| now.duration_since(t) < Duration::from_secs(3))
-                && emit_rekey(peer, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+                && emit_rekey(peer, &self.own_priv, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
             {
                 peer.init_sent_at = Some(now);
                 tracing::info!(
@@ -1735,6 +1770,281 @@ mod tests {
         assert!(state.peers[0].relay_pinned);
         assert!(!state.peers[0].disco_validated);
         assert_eq!(state.peers[0].candidates, vec![new_reflexive]);
+    }
+
+    #[tokio::test]
+    async fn fresh_responder_recovers_on_tun_egress_stale_data_and_tick_over_relay() {
+        let (init_key, resp_key) = ordered_keys(75, 76);
+        let init_pub = PublicKey::from(&init_key);
+        let resp_pub = PublicKey::from(&resp_key);
+        let unreachable_lan = SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 88), 51820));
+
+        // 1. Fresh responder with uninitialized RawCryptor receives TUN egress -> must emit INIT.
+        let mut fresh_resp = Peer::fresh(*init_pub.as_bytes(), vec![unreachable_lan], false, PeerStat::new(vec![]), &resp_key);
+        fresh_resp.prefer_relay = true;
+        let TestRelay { out: relay_out, rx: mut relay_rx, _targets: _t1 } = available_relay();
+        let (tun_out, _tun_in) = mpsc::channel(16);
+        let mut resp_state = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![fresh_resp],
+            index_map: IndexTable::new(HashMap::new(), Arc::default(), 0),
+            udp: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            relay_out: Some(relay_out),
+            own_priv: resp_key.clone(),
+            own_pub: resp_pub,
+            force_relay: false,
+            tun_out,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+        let mut ebuf = [0u8; 2048];
+        let mut gso = crate::gso::GsoBatch::new();
+        let mut pkt = v4_pkt([100, 72, 16, 2]);
+        pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+        resp_state.on_tun_egress(*init_pub.as_bytes(), &pkt, &mut ebuf, &mut gso).await;
+        let (dst, init_bytes) = relay_rx.try_recv().expect("fresh responder must emit demand INIT over relay");
+        assert_eq!(dst, *init_pub.as_bytes());
+        assert_eq!(init_bytes.first(), Some(&T_HANDSHAKE_INIT));
+        assert!(resp_state.peers[0].init_packet.is_some());
+
+        // 2. Fresh responder receiving undecryptable pre-restart T_DATA over relay must adopt relay
+        // and immediately send a valid INIT back over relay.
+        let (mut old_init_peer, _old_resp, _old_idx) = establish_session(&init_key, &resp_key, vec![unreachable_lan]);
+        let stale_data = old_init_peer.raw.on_send(&[], &mut ebuf).unwrap().to_vec();
+
+        let fresh_resp2 = Peer::fresh(*init_pub.as_bytes(), vec![unreachable_lan], false, PeerStat::new(vec![]), &resp_key);
+        let TestRelay { out: relay_out2, rx: mut relay_rx2, _targets: _t2 } = available_relay();
+        let (tun_out2, _tun_in2) = mpsc::channel(16);
+        let mut resp_state2 = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![fresh_resp2],
+            index_map: IndexTable::new(HashMap::new(), Arc::default(), 0),
+            udp: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            relay_out: Some(relay_out2),
+            own_priv: resp_key.clone(),
+            own_pub: resp_pub,
+            force_relay: false,
+            tun_out: tun_out2,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+        assert!(!resp_state2.peers[0].prefer_relay);
+        resp_state2.on_relay_in(*init_pub.as_bytes(), &stale_data, &mut ebuf).await;
+        assert!(resp_state2.peers[0].prefer_relay);
+        let (dst2, fast_init) = relay_rx2.try_recv().expect("fresh responder must reply with fast INIT over relay");
+        assert_eq!(dst2, *init_pub.as_bytes());
+        assert_eq!(fast_init.first(), Some(&T_HANDSHAKE_INIT));
+
+        // 3. Even with zero traffic and even if disco_validated was set, an un-handshaked peer
+        // falls back to relay by tick 6 and a silent fresh responder proactively initiates by tick 8.
+        let mut fresh_resp3 = Peer::fresh(*init_pub.as_bytes(), vec![unreachable_lan], false, PeerStat::new(vec![]), &resp_key);
+        fresh_resp3.disco_validated = true;
+        let TestRelay { out: relay_out3, rx: mut relay_rx3, _targets: _t3 } = available_relay();
+        let (tun_out3, _tun_in3) = mpsc::channel(16);
+        let mut resp_state3 = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![fresh_resp3],
+            index_map: IndexTable::new(HashMap::new(), Arc::default(), 0),
+            udp: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            relay_out: Some(relay_out3),
+            own_priv: resp_key,
+            own_pub: resp_pub,
+            force_relay: false,
+            tun_out: tun_out3,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+        for _ in 0..8 {
+            resp_state3.on_tick(&mut ebuf).await;
+        }
+        assert!(resp_state3.peers[0].prefer_relay);
+        let (dst3, proactive_init) = relay_rx3.try_recv().expect("fresh responder must proactively initiate over relay");
+        assert_eq!(dst3, *init_pub.as_bytes());
+        assert_eq!(proactive_init.first(), Some(&T_HANDSHAKE_INIT));
+    }
+
+    #[tokio::test]
+    async fn cross_nat_peers_establish_and_recover_after_responder_restart_via_real_relay_server() {
+        use fluxpeer_relay_server::server::{AllowAll, Config as RelayCfg, RelayServer};
+
+        let relay_secret = StaticSecret::from([99; 32]);
+        let relay_pub = PublicKey::from(&relay_secret).to_bytes();
+        let server = Arc::new(RelayServer::new(RelayCfg::default(), Arc::new(AllowAll::default()), relay_secret));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(server.serve(listener));
+
+        let (a_priv, b_priv) = ordered_keys(81, 82);
+        let a_pub = PublicKey::from(&a_priv);
+        let b_pub = PublicKey::from(&b_priv);
+
+        let target = crate::relay::RelayTarget {
+            addr: relay_addr,
+            anytls: false,
+            bond: false,
+            bond_links: None,
+            node_id: "hub-relay".into(),
+            public_key: Some(relay_pub),
+        };
+
+        let spawn_relay_client = |priv_key: StaticSecret, target: crate::relay::RelayTarget| {
+            let (_tx, rx) = tokio::sync::watch::channel(vec![target]);
+            let (out_tx, out_rx) = mpsc::channel(64);
+            let (in_tx, in_rx) = mpsc::channel(64);
+            let relay_out = RelayOut::new(out_tx, rx.clone());
+            let task = tokio::spawn(crate::relay::relay_supervisor_with_roam(rx, priv_key, out_rx, in_tx, None, None));
+            (relay_out, in_rx, _tx, task)
+        };
+
+        let (a_relay_out, mut a_relay_in, _a_keep, a_sup) = spawn_relay_client(a_priv.clone(), target.clone());
+        let (b_relay_out, mut b_relay_in, _b_keep, b_sup) = spawn_relay_client(b_priv.clone(), target.clone());
+
+        // Cross-NAT: both peers only know each other's unreachable private LAN addresses.
+        let unreachable_a = SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 11), 51820));
+        let unreachable_b = SocketAddr::from((std::net::Ipv4Addr::new(172, 16, 0, 22), 51820));
+
+        let mut peer_b_on_a = Peer::fresh(*b_pub.as_bytes(), vec![unreachable_b], false, PeerStat::new(vec![]), &a_priv);
+        let init_a = peer_b_on_a.raw.init_handshake(a_priv.clone(), b_pub).unwrap();
+        let a_idx = le_u32(&init_a, 4).unwrap();
+        peer_b_on_a.init_packet = Some(init_a);
+
+        let (a_tun_tx, mut a_tun_rx) = mpsc::channel(16);
+        let a_allowed = Arc::new(arc_swap::ArcSwap::from_pointee(
+            RouteTable::default().with_peer(*b_pub.as_bytes(), 0, &["100.72.16.2/32".into()]),
+        ));
+        let mut a_state = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer_b_on_a],
+            index_map: IndexTable::new(HashMap::from([(a_idx, *b_pub.as_bytes())]), Arc::default(), 0),
+            udp: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            relay_out: Some(a_relay_out),
+            own_priv: a_priv.clone(),
+            own_pub: a_pub,
+            force_relay: false,
+            tun_out: a_tun_tx,
+            status: Arc::default(),
+            allowed: a_allowed,
+        };
+
+        let build_fresh_b = |relay_out: RelayOut, b_priv: StaticSecret, b_pub: PublicKey, a_pub: PublicKey| async move {
+            let peer_a_on_b = Peer::fresh(*a_pub.as_bytes(), vec![unreachable_a], false, PeerStat::new(vec![]), &b_priv);
+            let (b_tun_tx, b_tun_rx) = mpsc::channel(16);
+            let b_allowed = Arc::new(arc_swap::ArcSwap::from_pointee(
+                RouteTable::default().with_peer(*a_pub.as_bytes(), 0, &["100.72.16.1/32".into()]),
+            ));
+            let state = WorkerState {
+                disco_routes: Default::default(),
+                peers: vec![peer_a_on_b],
+                index_map: IndexTable::new(HashMap::new(), Arc::default(), 0),
+                udp: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+                relay_out: Some(relay_out),
+                own_priv: b_priv,
+                own_pub: b_pub,
+                force_relay: false,
+                tun_out: b_tun_tx,
+                status: Arc::default(),
+                allowed: b_allowed,
+            };
+            (state, b_tun_rx)
+        };
+
+        let (mut b_state, mut b_tun_rx) = build_fresh_b(b_relay_out, b_priv.clone(), b_pub, a_pub).await;
+
+        // Give both relay supervisors a moment to finish protocol v2 handshake.
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        let mut wire = [0u8; 2048];
+        // Drive 6 ticks on A so A falls back from unreachable direct LAN to Hub relay.
+        for _ in 0..6 {
+            a_state.on_tick(&mut wire).await;
+        }
+        assert!(a_state.peers[0].prefer_relay);
+
+        // Pump relay messages until both A and B complete handshake over the real RelayServer.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !a_state.peers[0].handshaked || !b_state.peers[0].handshaked {
+                tokio::select! {
+                    Some((src, bytes)) = b_relay_in.recv() => b_state.on_relay_in(src, &bytes, &mut wire).await,
+                    Some((src, bytes)) = a_relay_in.recv() => a_state.on_relay_in(src, &bytes, &mut wire).await,
+                }
+            }
+        })
+        .await
+        .expect("cross-NAT handshake over real relay server timed out");
+
+        // Exchange IPv4 packet A -> B through the real relay server.
+        let mut gso = crate::gso::GsoBatch::new();
+        let mut pkt_ab = v4_pkt([100, 72, 16, 2]);
+        pkt_ab[2..4].copy_from_slice(&20u16.to_be_bytes());
+        pkt_ab[12..16].copy_from_slice(&[100, 72, 16, 1]);
+        a_state.on_tun_egress(*b_pub.as_bytes(), &pkt_ab, &mut wire, &mut gso).await;
+        let received_on_b = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(p) = b_tun_rx.try_recv() { return p; }
+                let (src, bytes) = b_relay_in.recv().await.unwrap();
+                b_state.on_relay_in(src, &bytes, &mut wire).await;
+            }
+        })
+        .await
+        .expect("A -> B relayed packet timed out");
+        assert_eq!(received_on_b, pkt_ab);
+
+        // Now simulate responder B freshly restarting (losing its entire Noise session)
+        // while initiator A still holds its old live session.
+        b_sup.abort();
+        let (b_relay_out2, mut b_relay_in2, _b_keep2, b_sup2) = spawn_relay_client(b_priv.clone(), target);
+        let (mut b_restarted, mut b_tun_rx2) = build_fresh_b(b_relay_out2, b_priv, b_pub, a_pub).await;
+        tokio::time::sleep(Duration::from_millis(150)).await;
+
+        // A sends a keepalive/data packet under its old session -> B receives undecryptable T_DATA
+        // over relay -> B immediately adopts relay and sends a fresh INIT -> both recover in 1 RTT!
+        a_state.on_tick(&mut wire).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !b_restarted.peers[0].handshaked {
+                tokio::select! {
+                    Some((src, bytes)) = b_relay_in2.recv() => b_restarted.on_relay_in(src, &bytes, &mut wire).await,
+                    Some((src, bytes)) = a_relay_in.recv() => a_state.on_relay_in(src, &bytes, &mut wire).await,
+                }
+            }
+        })
+        .await
+        .expect("restarted cross-NAT responder recovery over real relay server timed out");
+
+        // Verify bidirectional data flows again: B -> A and A -> B.
+        let mut pkt_ba = v4_pkt([100, 72, 16, 1]);
+        pkt_ba[2..4].copy_from_slice(&20u16.to_be_bytes());
+        pkt_ba[12..16].copy_from_slice(&[100, 72, 16, 2]);
+        // Drain B's confirmation keepalive into A so A promotes the new responder session.
+        let (src, confirm) = tokio::time::timeout(Duration::from_secs(2), a_relay_in.recv()).await.unwrap().unwrap();
+        a_state.on_relay_in(src, &confirm, &mut wire).await;
+
+        b_restarted.on_tun_egress(*a_pub.as_bytes(), &pkt_ba, &mut wire, &mut gso).await;
+        let received_on_a = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(p) = a_tun_rx.try_recv() { return p; }
+                let (src, bytes) = a_relay_in.recv().await.unwrap();
+                a_state.on_relay_in(src, &bytes, &mut wire).await;
+            }
+        })
+        .await
+        .expect("B -> A relayed packet after restart timed out");
+        assert_eq!(received_on_a, pkt_ba);
+
+        a_state.on_tun_egress(*b_pub.as_bytes(), &pkt_ab, &mut wire, &mut gso).await;
+        let received_on_b2 = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let Ok(p) = b_tun_rx2.try_recv() { return p; }
+                let (src, bytes) = b_relay_in2.recv().await.unwrap();
+                b_restarted.on_relay_in(src, &bytes, &mut wire).await;
+            }
+        })
+        .await
+        .expect("A -> B relayed packet after restart timed out");
+        assert_eq!(received_on_b2, pkt_ab);
+
+        a_sup.abort();
+        b_sup2.abort();
+        server_task.abort();
     }
 
 }
