@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Update releases.json on the `meta` branch from a release's SHA256SUMS.txt."""
+"""Update releases.json on the `next` branch from a release's SHA256SUMS.txt."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import json
 import os
 import re
 import sys
+
 
 def main() -> None:
     if len(sys.argv) != 5:
@@ -38,7 +39,9 @@ def main() -> None:
             sha, fname = parts[0].lower(), parts[1].lstrip("*")
             key = classify_asset(component, tag, fname)
             if key:
-                assets[key] = {"url": f"{base_url}/{fname}", "sha256": sha}
+                # GitHub Releases rewrites '~' in uploaded package filenames to '.'.
+                url_fname = fname.replace("~", ".")
+                assets[key] = {"url": f"{base_url}/{url_fname}", "sha256": sha}
 
     if not assets:
         sys.exit(f"No recognized assets found in {sums_path} for component={component}")
@@ -50,7 +53,9 @@ def main() -> None:
         data = {"schema_version": 1, "channels": {}}
 
     data["schema_version"] = 1
-    data["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    data["updated_at"] = datetime.datetime.now(datetime.timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
     channels = data.setdefault("channels", {})
     ch_obj = channels.setdefault(channel, {})
     ch_obj[component] = {
@@ -78,9 +83,29 @@ def classify_asset(component: str, tag: str, fname: str) -> str | None:
             arch = "amd64" if m.group(1) == "x86_64" else "arm64"
             return f"rpm-{arch}"
     elif component == "desktop":
-        m = re.match(rf"^fluxpeer-desktop-{re.escape(tag)}-(.+)\.(tar\.gz|zip|dmg|pkg|exe|msi|deb|rpm|AppImage)$", fname)
+        m = re.match(
+            rf"^fluxpeer-desktop-{re.escape(tag)}-(.+)-setup\.exe$", fname
+        )
+        if m:
+            return f"setup-{m.group(1)}"
+        m = re.match(
+            rf"^fluxpeer-desktop-{re.escape(tag)}-(.+)\.(dmg|pkg|msi|AppImage)$",
+            fname,
+        )
+        if m:
+            return f"{m.group(2).lower()}-{m.group(1)}"
+        m = re.match(
+            rf"^fluxpeer-desktop-{re.escape(tag)}-(.+)\.(tar\.gz|zip)$", fname
+        )
         if m:
             return m.group(1)
+        m = re.match(r"^fluxpeer-desktop_.*_(amd64|arm64)\.deb$", fname)
+        if m:
+            return f"deb-{m.group(1)}"
+        m = re.match(r"^fluxpeer-desktop-.*\.(x86_64|aarch64)\.rpm$", fname)
+        if m:
+            arch = "amd64" if m.group(1) == "x86_64" else "arm64"
+            return f"rpm-{arch}"
     elif component == "android":
         if fname.endswith(".apk"):
             return "apk"

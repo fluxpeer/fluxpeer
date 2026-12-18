@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-03T14:11:32Z",
+  "updated_at": "2026-12-18T10:42:00Z",
   "channels": {
     "beta": {
       "cli": {
@@ -17,19 +17,19 @@
             "sha256": "a7b341552212b91ba8475d121e630cec4e6be0146047806a5fe6c3f8905129c4"
           },
           "deb-amd64": {
-            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer_0.9.0~beta.3_amd64.deb",
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer_0.9.0.beta.3_amd64.deb",
             "sha256": "de00623f33fc662d62e01d87780e3fb68a745cd1838ca775ce3819e9aae83f34"
           },
           "deb-arm64": {
-            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer_0.9.0~beta.3_arm64.deb",
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer_0.9.0.beta.3_arm64.deb",
             "sha256": "ea88755e74823ed32a251208207b2c79a90cdcb75798ec95527edf234db576d7"
           },
           "rpm-amd64": {
-            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-0.9.0~beta.3-1.x86_64.rpm",
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-0.9.0.beta.3-1.x86_64.rpm",
             "sha256": "2f5ed1d8d3330ac235cd857c6a2223bd2ee7f593386a1341c1348e3c571b4f8f"
           },
           "rpm-arm64": {
-            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-0.9.0~beta.3-1.aarch64.rpm",
+            "url": "https://github.com/fluxpeer/fluxpeer/releases/download/v0.9.0-beta.3/fluxpeer-0.9.0.beta.3-1.aarch64.rpm",
             "sha256": "1ac8271696f987149334731b716474f7c5568f712cf363d36a96d9ba5614cf01"
           },
           "x86_64-apple-darwin": {
@@ -47,25 +47,45 @@
         }
       },
       "desktop": {
-        "version": "0.9.0-beta.2",
-        "tag": "v0.9.0-beta.2",
-        "release_url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/tag/v0.9.0-beta.2",
+        "version": "0.9.0-beta.3",
+        "tag": "v0.9.0-beta.3",
+        "release_url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/tag/v0.9.0-beta.3",
         "assets": {
           "aarch64-apple-darwin": {
-            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.2/fluxpeer-desktop-v0.9.0-beta.2-aarch64-apple-darwin.tar.gz",
-            "sha256": "3c4f9070235e094e234a30ceecab07757986de627ff971b6b03f6ff0e7005300"
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop-v0.9.0-beta.3-aarch64-apple-darwin.tar.gz",
+            "sha256": "06d62dd0d02c4a40e62d788be70d58b5284a6e7e2653202d071977134174ef9c"
+          },
+          "deb-amd64": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop_0.9.0.beta.3_amd64.deb",
+            "sha256": "aba3f58657ffa03219f46cd4de985e141a61fe9131928104ca72b41e2d24f325"
+          },
+          "dmg-aarch64-apple-darwin": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop-v0.9.0-beta.3-aarch64-apple-darwin.dmg",
+            "sha256": "30626df0b27b59672463c13e639e4397b72db39bf7a7e4caba53e168fdcd0cca"
+          },
+          "dmg-x86_64-apple-darwin": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop-v0.9.0-beta.3-x86_64-apple-darwin.dmg",
+            "sha256": "753e99830e754ced8e03fca99a7a4f972287e0cfccd74081f9e261f5b2a7cd94"
+          },
+          "rpm-amd64": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop-0.9.0.beta.3-1.x86_64.rpm",
+            "sha256": "75f1579de37f94efd34411e84e9d885a600626dc51d416a7d0437e28eb81da0a"
+          },
+          "setup-x86_64-pc-windows-msvc": {
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop-v0.9.0-beta.3-x86_64-pc-windows-msvc-setup.exe",
+            "sha256": "2639289e1034ffad2b6eec068406064cc7eca79e3ff0d0d7f9c9e542122fd025"
           },
           "x86_64-apple-darwin": {
-            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.2/fluxpeer-desktop-v0.9.0-beta.2-x86_64-apple-darwin.tar.gz",
-            "sha256": "b6ab94b3f1ce600b6fc6463e03cab6e85d85a06f559d79809dcc69f5a1724ecc"
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop-v0.9.0-beta.3-x86_64-apple-darwin.tar.gz",
+            "sha256": "c9ea95bf5c5ecb32b017ea71f81af10a7341d15ecc21d798604205099c6ef236"
           },
           "x86_64-pc-windows-msvc": {
-            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.2/fluxpeer-desktop-v0.9.0-beta.2-x86_64-pc-windows-msvc.zip",
-            "sha256": "6a47ddc38735d19fd78e4986d3f439476f0297c2e3ae77129794165c560205d5"
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop-v0.9.0-beta.3-x86_64-pc-windows-msvc.zip",
+            "sha256": "b5c457a4f164015f791709c0d26910e4bb224a5f14a8a0979391c0ecb648fe12"
           },
           "x86_64-unknown-linux-gnu": {
-            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.2/fluxpeer-desktop-v0.9.0-beta.2-x86_64-unknown-linux-gnu.tar.gz",
-            "sha256": "9e8af6c8cd0e1dfdc21f352543d54efd399c54e39c638b2c448153e80446da97"
+            "url": "https://github.com/fluxpeer/fluxpeer-desktop/releases/download/v0.9.0-beta.3/fluxpeer-desktop-v0.9.0-beta.3-x86_64-unknown-linux-gnu.tar.gz",
+            "sha256": "488cf8b09f117f460227f665a434a508e2d374b4caace201d8e5974d8a5e0e0c"
           }
         }
       },
