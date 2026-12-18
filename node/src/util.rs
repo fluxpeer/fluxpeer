@@ -14,6 +14,14 @@ pub(crate) const T_DATA: u8 = 4;
 /// so this tolerates a few lost keepalives before falling back.
 pub(crate) const LIVENESS_DEAD_SECS: u64 = 5;
 
+/// Upper bound for RTT-scaled direct liveness timeout so a transient latency
+/// spike or delayed handshake response can never stall relay fallback for minutes.
+pub(crate) const LIVENESS_DEAD_MAX_SECS: u64 = 15;
+
+/// Upper bound on an individual handshake RTT sample; anything longer reflects
+/// retransmit/offline delay rather than path RTT and is ignored.
+pub(crate) const RTT_SAMPLE_MAX_SECS: u64 = 5;
+
 /// WireGuard rekeys a session after this long (REKEY_AFTER_TIME). The initiator
 /// re-handshakes over the current path: forward secrecy + nonce-exhaustion safety
 /// (the crypto layer enforces no time-based expiry, only a hard nonce ceiling).
@@ -159,6 +167,22 @@ pub(crate) fn url_host(value: &str) -> std::io::Result<String> {
     }
 }
 
+/// Whether `ip` is a non-global LAN/link-local/CGNAT address that becomes stale
+/// when the host roams to a different local network (excludes loopback and global IPs).
+pub(crate) fn is_private_or_link_local(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_private()
+                || v4.is_link_local()
+                || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+        }
+        IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
+        }
+    }
+}
+
 /// Little-endian u32 at offset `off` (wg session indices), if in bounds.
 pub(crate) fn le_u32(b: &[u8], off: usize) -> Option<u32> {
     b.get(off..off + 4)
@@ -270,5 +294,20 @@ mod tests {
         // Fresh tx_id is within the window; an all-zero (epoch) timestamp is not.
         assert!(disco_replay_ok(&disco_tx_id()));
         assert!(!disco_replay_ok(&[0u8; 12]));
+    }
+
+    #[test]
+    fn private_and_link_local_classification() {
+        assert!(is_private_or_link_local(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1))));
+        assert!(is_private_or_link_local(IpAddr::V4(Ipv4Addr::new(172, 16, 0, 1))));
+        assert!(is_private_or_link_local(IpAddr::V4(Ipv4Addr::new(192, 168, 0, 1))));
+        assert!(is_private_or_link_local(IpAddr::V4(Ipv4Addr::new(169, 254, 1, 1))));
+        assert!(is_private_or_link_local(IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1))));
+        assert!(is_private_or_link_local("fd00::1".parse().unwrap()));
+        assert!(is_private_or_link_local("fe80::1".parse().unwrap()));
+        assert!(!is_private_or_link_local(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(!is_private_or_link_local("::1".parse().unwrap()));
+        assert!(!is_private_or_link_local("198.51.100.10".parse().unwrap()));
+        assert!(!is_private_or_link_local("2001:db8::1".parse().unwrap()));
     }
 }

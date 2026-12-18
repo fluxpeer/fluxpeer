@@ -156,15 +156,31 @@ impl Peer {
         Some(auth_disco_dgram(&self.disco_key, &Disco::Ping { tx_id, sender: *own_pub }))
     }
 
-    /// Fold a fresh RTT sample (init→resp) into the smoothed estimate.
+    /// Fold a fresh RTT sample (init→resp) into the smoothed estimate. Samples
+    /// above `RTT_SAMPLE_MAX_SECS` reflect retransmit/offline lag rather than
+    /// link latency and are ignored so they cannot inflate the liveness deadline.
     pub(crate) fn note_rtt(&mut self) {
         if let Some(t) = self.init_sent_at.take() {
             let sample = Instant::now().duration_since(t);
+            if sample > Duration::from_secs(crate::util::RTT_SAMPLE_MAX_SECS) {
+                return;
+            }
             self.rtt = Some(match self.rtt {
                 Some(r) => (r * 4 + sample) / 5,
                 None => sample,
             });
         }
+    }
+
+    /// RTT-adaptive direct-path liveness deadline, strictly clamped to
+    /// `[LIVENESS_DEAD_SECS, LIVENESS_DEAD_MAX_SECS]`.
+    pub(crate) fn liveness_dead(&self) -> Duration {
+        self.rtt.map_or(Duration::from_secs(crate::util::LIVENESS_DEAD_SECS), |r| {
+            (r * 8).clamp(
+                Duration::from_secs(crate::util::LIVENESS_DEAD_SECS),
+                Duration::from_secs(crate::util::LIVENESS_DEAD_MAX_SECS),
+            )
+        })
     }
 }
 
@@ -216,10 +232,12 @@ pub(crate) async fn accept_init(
     relay_out: &Option<RelayOut>,
     index_map: &mut crate::worker::IndexTable,
 ) {
-    // Retransmitted (byte-identical) init we already answered → resend the SAME
-    // resp and keep the existing session, instead of building a new one the
-    // initiator won't use.
-    if let Some(peer) = peers.iter().find(|p| p.last_init.as_deref() == Some(bytes)) {
+    // Retransmitted (byte-identical) init we already answered → update the reply
+    // transport to the path this retransmit actually arrived on (e.g. relay after
+    // direct failed) and resend the SAME resp instead of churning the session.
+    if let Some(peer) = peers.iter_mut().find(|p| p.last_init.as_deref() == Some(bytes)) {
+        set_path(peer, from, via);
+        peer.last_recv = Some(Instant::now());
         if let Some(resp) = peer.last_resp.clone() {
             send_to_peer(udp, peer, force_relay, relay_out, &resp).await;
         }
@@ -378,14 +396,16 @@ pub(crate) fn set_path(peer: &mut Peer, from: Option<SocketAddr>, via: &str) {
     match via {
         // UDP-direct: roam to the current source + record direct-path liveness, but
         // never un-pin a peer whose direct *data* path was declared dead
-        // (relay_pinned) — only the tick's re-probe does that.
+        // (relay_pinned) — only the tick's re-probe does that. When already using
+        // relay (`prefer_relay`), also require bidirectional disco validation so a
+        // one-way direct packet cannot pull replies onto a broken reverse path.
         "udp-direct" => {
             if let Some(f) = from {
                 peer.direct_addr = Some(f);
             }
             peer.last_recv_direct = Some(Instant::now());
             peer.prefer_tcp = false;
-            if !peer.relay_pinned {
+            if !peer.relay_pinned && (!peer.prefer_relay || peer.disco_validated) {
                 peer.prefer_relay = false;
             }
         }
@@ -403,6 +423,14 @@ pub(crate) fn set_path(peer: &mut Peer, from: Option<SocketAddr>, via: &str) {
             }
         }
         // Relay: the peer is reaching us via the relay → reply via the relay.
-        _ => peer.prefer_relay = true,
+        // Clear stale disco validation on transition from direct so direct recovery
+        // requires fresh bidirectional proof.
+        _ => {
+            if !peer.prefer_relay {
+                peer.disco_validated = false;
+            }
+            peer.prefer_tcp = false;
+            peer.prefer_relay = true;
+        }
     }
 }

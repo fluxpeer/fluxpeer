@@ -134,6 +134,10 @@ pub(crate) enum WorkerMsg {
         pubkey: [u8; 32],
         candidates: Vec<SocketAddr>,
     },
+    /// Local network interface / egress IPv4 changed (e.g. Wi-Fi → cellular hotspot).
+    /// Invalidate stale private/LAN direct endpoints, drop half-open TCP-direct
+    /// channels, immediately fail affected peers over to relay, and re-probe.
+    LocalRoam,
 }
 
 /// Immutable, pre-parsed routing snapshot. Construction and conflict reporting
@@ -264,15 +268,17 @@ pub(crate) struct WorkerState {
     pub(crate) allowed: Arc<arc_swap::ArcSwap<RouteTable>>,
 }
 
-/// A restarted responder has no session/init to send. Without a relay, the
-/// surviving initiator must recover on authenticated silence, not wait 120s.
+/// A restarted responder or a peer whose relay rekey was dropped mid-roam has no
+/// live reply path. Without a relay, or once already on relay, the surviving
+/// initiator must recover on authenticated silence (with exponential backoff),
+/// rather than waiting 120s.
 fn rekey_due(peer: &Peer, own_pub: &[u8; 32], now: Instant, relay_available: bool) -> bool {
     if own_pub >= &peer.pubkey || !peer.handshaked || peer.rekey_after.is_some_and(|t| now < t) { return false; }
-    let dead = peer.rtt.map_or(Duration::from_secs(LIVENESS_DEAD_SECS), |r| (r * 8).max(Duration::from_secs(LIVENESS_DEAD_SECS)));
+    let dead = peer.liveness_dead();
     if peer.init_sent_at.is_some_and(|t| now.duration_since(t) < dead) { return false; }
     let aged = peer.handshake_at.is_some_and(|t| now.duration_since(t) >= Duration::from_secs(REKEY_AFTER_SECS));
     let silent = peer.last_recv.is_some_and(|t| now.duration_since(t) >= dead);
-    aged || (!relay_available && silent)
+    aged || (silent && (!relay_available || peer.prefer_relay))
 }
 
 /// Emit a gapless rekey init on `peer` (the initiator side keeps the live session
@@ -280,9 +286,10 @@ fn rekey_due(peer: &Peer, own_pub: &[u8; 32], now: Instant, relay_available: boo
 /// peer's response routes back. Shared by the silent→relay fallback and the
 /// proactive session-aging paths. Returns whether an init was actually sent.
 /// Send a keepalive (encrypted empty data) down the peer's current path. A
-/// relay-pinned peer ALSO fires it directly + a disco ping to re-open the hole and
-/// test whether the direct path recovered (both ends do this, so a healed path
-/// delivers each other's direct keepalive). Free fn so the tick loop stays flat.
+/// relay-pinned peer probes direct reachability with authenticated disco pings,
+/// and sends a direct WG keepalive only after bidirectional disco validation
+/// succeeds — avoiding one-way direct keepalives that trick the remote peer out
+/// of relay.
 async fn keepalive_send(
     udp: &UdpSocket,
     own_pub: &[u8; 32],
@@ -292,13 +299,19 @@ async fn keepalive_send(
     ka: &[u8],
 ) {
     send_to_peer(udp, peer, force_relay, relay_out, ka).await;
-    if peer.relay_pinned && !force_relay && let Some(ping) = peer.disco_ping(own_pub) {
+    if peer.relay_pinned && !force_relay && peer.disco_validated {
         if let Some(addr) = peer.direct_addr {
             let _ = udp.send_to(ka, addr).await;
-            let _ = udp.send_to(&ping, addr).await;
         }
-        for c in &peer.candidates {
-            let _ = udp.send_to(&ping, *c).await;
+        if let Some(ping) = peer.disco_ping(own_pub) {
+            if let Some(addr) = peer.direct_addr {
+                let _ = udp.send_to(&ping, addr).await;
+            }
+            for c in &peer.candidates {
+                if Some(*c) != peer.direct_addr {
+                    let _ = udp.send_to(&ping, *c).await;
+                }
+            }
         }
     }
 }
@@ -347,7 +360,10 @@ impl WorkerState {
     async fn handle(&mut self, msg: WorkerMsg, dbuf: &mut [u8], ebuf: &mut [u8], gso: &mut crate::gso::GsoBatch) {
         match msg {
             WorkerMsg::TunEgress { pk, pkt } => self.on_tun_egress(pk, &pkt, ebuf, gso).await,
-            WorkerMsg::TcpConn { pk, conn_gen, out } => self.on_tcp_conn(pk, conn_gen, out),
+            WorkerMsg::TcpConn { pk, conn_gen, out } => {
+                gso.flush(&self.udp).await;
+                self.on_tcp_conn(pk, conn_gen, out).await;
+            }
             WorkerMsg::AddPeer {
                 pubkey,
                 candidates,
@@ -361,6 +377,10 @@ impl WorkerState {
             WorkerMsg::UpdateCandidates { pubkey, candidates } => {
                 gso.flush(&self.udp).await;
                 self.on_update_candidates(pubkey, candidates).await;
+            }
+            WorkerMsg::LocalRoam => {
+                gso.flush(&self.udp).await;
+                self.on_local_roam().await;
             }
             // Arms that may themselves send (handshake resp / keepalive) flush the
             // pending egress batch first so wire order stays sane.
@@ -408,8 +428,13 @@ impl WorkerState {
             *peer.stat.endpoint.lock() = peer.direct_addr;
 
             if !self.force_relay && !peer.disco_validated && let Some(ping) = peer.disco_ping(self.own_pub.as_bytes()) {
+                if let Some(addr) = peer.direct_addr {
+                    let _ = self.udp.send_to(&ping, addr).await;
+                }
                 for c in &peer.candidates {
-                    let _ = self.udp.send_to(&ping, *c).await;
+                    if Some(*c) != peer.direct_addr {
+                        let _ = self.udp.send_to(&ping, *c).await;
+                    }
                 }
             }
             if !peer.handshaked {
@@ -465,6 +490,7 @@ impl WorkerState {
                     // initiator drive the rekey. This silently broke multi-peer meshes.
                     let init = out.to_vec();
                     self.index_map.insert(idx, peer.pubkey);
+                    peer.init_sent_at = Some(now);
                     send_to_peer(&self.udp, peer, self.force_relay, &self.relay_out, &init).await;
                 }
             }
@@ -475,11 +501,8 @@ impl WorkerState {
             // keep its direct path "alive" forever and keep replying into the dead
             // direct address — the peer reaches us via relay but we never reply via
             // relay, a one-way black hole (the mobile inbound-NAT failure). The
-            // threshold is RTT-ADAPTIVE (>= 8×RTT, floor LIVENESS_DEAD_SECS) so a
-            // high-latency WAN path isn't declared dead before its 1s keepalives arrive.
-            let dead = peer.rtt.map_or(Duration::from_secs(LIVENESS_DEAD_SECS), |r| {
-                (r * 8).max(Duration::from_secs(LIVENESS_DEAD_SECS))
-            });
+            // threshold is RTT-ADAPTIVE and strictly bounded to [5s, 15s].
+            let dead = peer.liveness_dead();
             let silent = peer
                 .last_recv_direct
                 .map(|t| now.duration_since(t) >= dead)
@@ -493,6 +516,8 @@ impl WorkerState {
                 tracing::warn!("direct path silent; rekeying over relay");
                 peer.prefer_relay = true;
                 peer.relay_pinned = true;
+                peer.prefer_tcp = false;
+                peer.disco_validated = false;
                 // Hysteresis: if we upgraded off relay only moments ago, this is a
                 // flap — count it (capped) so the upgrade gate below makes us stay
                 // pinned longer each time. A long-stable upgrade resets it.
@@ -510,12 +535,14 @@ impl WorkerState {
                 }
             }
             // Upgrade: a pinned peer whose DIRECT path started delivering
-            // authenticated packets again leaves the relay. Gated on fresh direct
-            // evidence AND a minimum pin time that grows with the flap count
-            // (1,2,4,…,32s) — so a path that recovers then dies right back never
-            // wins the upgrade, and the peer settles on the stable relay.
+            // authenticated packets again leaves the relay. UDP-direct upgrades
+            // require fresh bidirectional disco validation (`disco_validated`)
+            // in addition to direct WG receipt and the flap-backed `min_pin`
+            // gate, preventing one-way direct packets from breaking relay fallback.
             let min_pin = Duration::from_secs(1u64 << peer.flaps.min(5));
+            let direct_ready = peer.prefer_tcp || peer.disco_validated;
             if peer.relay_pinned
+                && direct_ready
                 && peer
                     .last_recv_direct
                     .map(|t| now.duration_since(t) < Duration::from_secs(LIVENESS_DEAD_SECS))
@@ -686,22 +713,85 @@ impl WorkerState {
         }
     }
 
-    fn on_tcp_conn(&mut self, pk: [u8; 32], conn_gen: u64, out: Option<mpsc::Sender<Vec<u8>>>) {
+    async fn on_tcp_conn(&mut self, pk: [u8; 32], conn_gen: u64, out: Option<mpsc::Sender<Vec<u8>>>) {
         // Honor the generation: a newer connection wins, and a stale "down"
         // (gen < current) is ignored so it can't clobber a live redial.
-        if let Some(peer) = self.peers.iter_mut().find(|p| p.pubkey == pk) {
-            match out {
-                Some(tx) => {
-                    peer.tcp_out = Some(tx);
-                    peer.tcp_gen = conn_gen;
-                    tracing::info!(peer = %hex::encode(&pk[..4]), conn = conn_gen, "tcp-direct up");
-                }
-                None if peer.tcp_gen == conn_gen => {
-                    peer.tcp_out = None;
+        let Some(peer) = self.peers.iter_mut().find(|p| p.pubkey == pk) else {
+            return;
+        };
+        match out {
+            Some(tx) => {
+                peer.tcp_out = Some(tx);
+                peer.tcp_gen = conn_gen;
+                tracing::info!(peer = %hex::encode(&pk[..4]), conn = conn_gen, "tcp-direct up");
+            }
+            None if peer.tcp_gen == conn_gen => {
+                let now = Instant::now();
+                let relay_ok = self.relay_out.as_ref().is_some_and(RelayOut::available);
+                let was_prefer_tcp = peer.prefer_tcp;
+                let stale_private = peer
+                    .direct_addr
+                    .is_some_and(|a| crate::util::is_private_or_link_local(a.ip()));
+                peer.tcp_out = None;
+                peer.prefer_tcp = false;
+                peer.disco_validated = false;
+                if was_prefer_tcp || stale_private {
+                    peer.flaps = 0;
+                    peer.authenticated_data();
+                    if stale_private {
+                        if relay_ok {
+                            peer.direct_addr = None;
+                        } else {
+                            peer.direct_addr = peer
+                                .candidates
+                                .iter()
+                                .copied()
+                                .find(|c| !crate::util::is_private_or_link_local(c.ip()))
+                                .or(peer.direct_addr);
+                        }
+                    }
+                    if relay_ok && !self.force_relay {
+                        peer.prefer_relay = true;
+                        peer.relay_pinned = true;
+                        peer.pinned_at = Some(now);
+                        peer.last_recv = Some(now);
+                        peer.last_recv_direct = None;
+                        tracing::warn!(
+                            peer = %hex::encode(&pk[..4]),
+                            conn = conn_gen,
+                            was_prefer_tcp,
+                            stale_private,
+                            "tcp-direct down; failing over to relay"
+                        );
+                        if peer.handshaked
+                            && self.own_pub.as_bytes() < &peer.pubkey
+                            && emit_rekey(peer, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+                        {
+                            peer.init_sent_at = Some(now);
+                        } else if !peer.handshaked
+                            && let Some(init) = peer.init_packet.clone()
+                        {
+                            send_to_peer(&self.udp, peer, self.force_relay, &self.relay_out, &init).await;
+                            peer.init_sent_at = Some(now);
+                        }
+                    } else {
+                        tracing::info!(peer = %hex::encode(&pk[..4]), conn = conn_gen, "tcp-direct down");
+                    }
+                } else {
                     tracing::info!(peer = %hex::encode(&pk[..4]), conn = conn_gen, "tcp-direct down");
                 }
-                None => {} // stale older connection closing; ignore
+                if !self.force_relay && let Some(ping) = peer.disco_ping(self.own_pub.as_bytes()) {
+                    if let Some(addr) = peer.direct_addr {
+                        let _ = self.udp.send_to(&ping, addr).await;
+                    }
+                    for c in &peer.candidates {
+                        if Some(*c) != peer.direct_addr {
+                            let _ = self.udp.send_to(&ping, *c).await;
+                        }
+                    }
+                }
             }
+            None => {} // stale older connection closing; ignore
         }
     }
 
@@ -761,24 +851,107 @@ impl WorkerState {
     /// Reconcile: a peer re-reported its endpoint set. Swap its disco candidates and
     /// re-open the hole toward them, but KEEP the live wg session + receiver index —
     /// so its in-flight DATA (still carrying the index we assigned) keeps routing,
-    /// and roaming/disco adopts the working endpoint. Replacing the session here (the
-    /// old remove+add) silently desynced the index on every endpoint change.
+    /// and roaming/disco adopts the working endpoint. When the peer's previously
+    /// active `direct_addr` is no longer advertised (the peer roamed off that LAN/IP),
+    /// fail over to relay immediately rather than sending into a dead endpoint.
     async fn on_update_candidates(&mut self, pubkey: [u8; 32], candidates: Vec<SocketAddr>) {
         let Some(peer) = self.peers.iter_mut().find(|p| p.pubkey == pubkey) else {
             return;
         };
+        let now = Instant::now();
+        let relay_ok = self.relay_out.as_ref().is_some_and(RelayOut::available);
         peer.candidates = candidates.clone();
         peer.disco_validated = false; // re-validate against the new endpoints
-        if let Some(addr) = peer.direct_addr && !candidates.contains(&addr) {
-            peer.direct_addr = None;
-        }
+        let invalidated = if let Some(addr) = peer.direct_addr && !candidates.contains(&addr) {
+            peer.direct_addr = if relay_ok { None } else { candidates.first().copied() };
+            true
+        } else {
+            false
+        };
         peer.flaps = 0; // legitimate WAN IP change: allow immediate direct recovery
+        if invalidated {
+            peer.tcp_out = None;
+            peer.prefer_tcp = false;
+            peer.last_recv_direct = None;
+            if relay_ok && !self.force_relay {
+                peer.prefer_relay = true;
+                peer.relay_pinned = true;
+                peer.pinned_at = Some(now);
+                peer.last_recv = Some(now);
+            }
+        }
         if !self.force_relay && let Some(ping) = peer.disco_ping(self.own_pub.as_bytes()) {
             for c in &candidates {
                 let _ = self.udp.send_to(&ping, *c).await;
             }
         }
-        tracing::info!(peer = %hex::encode(&pubkey[..4]), n = candidates.len(), "peer endpoints updated (reconcile, session kept)");
+        tracing::info!(
+            peer = %hex::encode(&pubkey[..4]),
+            n = candidates.len(),
+            invalidated,
+            "peer endpoints updated (reconcile, session kept)"
+        );
+    }
+
+    /// Local uplink changed (roam): drop stale private/LAN direct endpoints and
+    /// half-open TCP-direct sockets, immediately fail affected peers over to relay,
+    /// and re-probe candidates so direct paths can re-establish when reachable.
+    async fn on_local_roam(&mut self) {
+        let now = Instant::now();
+        let relay_ok = self.relay_out.as_ref().is_some_and(RelayOut::available);
+        for peer in self.peers.iter_mut() {
+            peer.tcp_out = None;
+            peer.prefer_tcp = false;
+            peer.disco_validated = false;
+            peer.flaps = 0;
+            peer.authenticated_data();
+
+            let stale_private = peer
+                .direct_addr
+                .is_some_and(|a| crate::util::is_private_or_link_local(a.ip()));
+            if stale_private {
+                if relay_ok {
+                    peer.direct_addr = None;
+                } else {
+                    peer.direct_addr = peer
+                        .candidates
+                        .iter()
+                        .copied()
+                        .find(|c| !crate::util::is_private_or_link_local(c.ip()))
+                        .or(peer.direct_addr);
+                }
+            }
+
+            if relay_ok && !self.force_relay && (stale_private || peer.direct_addr.is_none()) {
+                peer.prefer_relay = true;
+                peer.relay_pinned = true;
+                peer.pinned_at = Some(now);
+                peer.last_recv = Some(now);
+                peer.last_recv_direct = None;
+                if peer.handshaked
+                    && self.own_pub.as_bytes() < &peer.pubkey
+                    && emit_rekey(peer, &self.udp, self.force_relay, &self.relay_out, &mut self.index_map).await
+                {
+                    peer.init_sent_at = Some(now);
+                }
+            }
+
+            if !self.force_relay && let Some(ping) = peer.disco_ping(self.own_pub.as_bytes()) {
+                if let Some(addr) = peer.direct_addr {
+                    let _ = self.udp.send_to(&ping, addr).await;
+                }
+                for c in &peer.candidates {
+                    if Some(*c) != peer.direct_addr {
+                        let _ = self.udp.send_to(&ping, *c).await;
+                    }
+                }
+            }
+        }
+        tracing::info!(
+            peers = self.peers.len(),
+            relay_ok,
+            "local roam: invalidated stale private endpoints and re-probing"
+        );
     }
 
     async fn on_tun_egress(&mut self, pk: [u8; 32], pkt: &[u8], ebuf: &mut [u8], gso: &mut crate::gso::GsoBatch) {
@@ -825,6 +998,7 @@ impl WorkerState {
                 if let Some(idx) = le_u32(enc, 4) {
                     self.index_map.insert(idx, pk);
                 }
+                peer.init_sent_at = Some(Instant::now());
                 gso.flush(&self.udp).await;
                 send_to_peer(&self.udp, peer, self.force_relay, &self.relay_out, enc).await;
             }
@@ -838,6 +1012,7 @@ impl WorkerState {
         // UDP-only); the ladder (tcp-direct / relay) sends each individually.
         if !self.force_relay
             && !peer.prefer_relay
+            && !peer.prefer_tcp
             && let Some(addr) = peer.direct_addr
         {
             gso.push(&self.udp, addr, enc).await;
@@ -1167,6 +1342,399 @@ mod tests {
         assert!(!state.relay_out.as_ref().unwrap().available());
         targets.send_replace(vec![crate::relay::RelayTarget { public_key: Some([7; 32]), addr: "192.0.2.1:443".parse().unwrap(), anytls: false, bond: false, bond_links: None, node_id: "edge".into() }]);
         assert!(state.relay_out.as_ref().unwrap().available());
+    }
+
+    struct TestRelay {
+        out: RelayOut,
+        rx: mpsc::Receiver<([u8; 32], Vec<u8>)>,
+        _targets: tokio::sync::watch::Sender<Vec<crate::relay::RelayTarget>>,
+    }
+
+    fn available_relay() -> TestRelay {
+        let (sender, rx) = mpsc::channel(32);
+        let (targets, updates) = tokio::sync::watch::channel(vec![crate::relay::RelayTarget {
+            public_key: Some([7; 32]),
+            addr: "192.0.2.1:443".parse().unwrap(),
+            anytls: false,
+            bond: false,
+            bond_links: None,
+            node_id: "edge".into(),
+        }]);
+        TestRelay {
+            out: RelayOut::new(sender, updates),
+            rx,
+            _targets: targets,
+        }
+    }
+
+    fn ordered_keys(seed_a: u8, seed_b: u8) -> (StaticSecret, StaticSecret) {
+        let a = StaticSecret::from([seed_a; 32]);
+        let b = StaticSecret::from([seed_b; 32]);
+        if PublicKey::from(&a).as_bytes() < PublicKey::from(&b).as_bytes() {
+            (a, b)
+        } else {
+            (b, a)
+        }
+    }
+
+    fn establish_session(
+        init_priv: &StaticSecret,
+        resp_priv: &StaticSecret,
+        candidates: Vec<SocketAddr>,
+    ) -> (Peer, fp_crypto::RawCryptor, u32) {
+        let resp_pub = PublicKey::from(resp_priv);
+        let mut peer = Peer::fresh(*resp_pub.as_bytes(), candidates, false, PeerStat::new(vec![]), init_priv);
+        let init = peer.raw.init_handshake(init_priv.clone(), resp_pub).unwrap();
+        let idx = le_u32(&init, 4).unwrap();
+        let mut responder = fp_crypto::RawCryptor::new::<fp_crypto_noise::Cryptor>();
+        let resp = responder.handle_handshake(resp_priv.clone(), resp_pub, &init).unwrap().unwrap();
+        peer.raw.handle_handshake_response(&resp).unwrap();
+        let mut wire = [0u8; 256];
+        let mut plain = [0u8; 256];
+        let ka = peer.raw.on_send(&[], &mut wire).unwrap();
+        responder.on_recv(ka, &mut plain).unwrap();
+        let now = Instant::now();
+        peer.handshaked = true;
+        peer.disco_validated = true;
+        peer.last_recv = Some(now);
+        peer.last_recv_direct = Some(now);
+        peer.handshake_at = Some(now);
+        (peer, responder, idx)
+    }
+
+    #[tokio::test]
+    async fn lan_to_hotspot_roam_fails_over_private_peer_to_relay_and_preserves_public_hub() {
+        let (own, lan_remote) = ordered_keys(15, 16);
+        let hub_remote = StaticSecret::from([17; 32]);
+        let own_pub = PublicKey::from(&own);
+        let lan_addr = SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 20), 51820));
+        let hub_addr: SocketAddr = "198.51.100.10:51820".parse().unwrap();
+
+        let (mut lan_peer, mut lan_resp, lan_idx) = establish_session(&own, &lan_remote, vec![lan_addr]);
+        let (tcp_tx, _tcp_rx) = mpsc::channel(4);
+        lan_peer.tcp_out = Some(tcp_tx);
+        lan_peer.tcp_gen = 1;
+        let lan_pk = lan_peer.pubkey;
+
+        let (hub_peer, _hub_resp, hub_idx) = establish_session(&own, &hub_remote, vec![hub_addr]);
+        let hub_pk = hub_peer.pubkey;
+
+        let TestRelay { out: relay_out, rx: mut relay_rx, _targets: _keep_targets } = available_relay();
+        let (tun_out, _tun_in) = mpsc::channel(16);
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut state = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![lan_peer, hub_peer],
+            index_map: IndexTable::new(HashMap::from([(lan_idx, lan_pk), (hub_idx, hub_pk)]), Arc::default(), 0),
+            udp,
+            relay_out: Some(relay_out),
+            own_priv: own,
+            own_pub,
+            force_relay: false,
+            tun_out,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+
+        state.on_local_roam().await;
+
+        // LAN peer immediately drops stale private endpoint + tcp_out and fails over to relay.
+        let lan = &state.peers[0];
+        assert_eq!(lan.direct_addr, None);
+        assert!(lan.tcp_out.is_none());
+        assert!(lan.prefer_relay);
+        assert!(lan.relay_pinned);
+        assert!(!lan.disco_validated);
+
+        // Public Hub peer keeps its public endpoint and resets disco for re-validation.
+        let hub = &state.peers[1];
+        assert_eq!(hub.direct_addr, Some(hub_addr));
+        assert!(!hub.prefer_relay);
+        assert!(!hub.disco_validated);
+
+        // Initiator emitted a relay rekey for the roamed LAN peer; subsequent TUN egress rides relay too.
+        let (dst, rekey_init) = relay_rx.try_recv().expect("expected relay rekey on roam");
+        assert_eq!(dst, lan_pk);
+        assert_eq!(rekey_init.first(), Some(&T_HANDSHAKE_INIT));
+
+        let mut ebuf = [0u8; 2048];
+        let mut gso = crate::gso::GsoBatch::new();
+        let mut pkt = v4_pkt([100, 72, 16, 4]);
+        pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+        state.on_tun_egress(lan_pk, &pkt, &mut ebuf, &mut gso).await;
+        let (dst, data_frame) = relay_rx.try_recv().expect("expected TUN egress over relay");
+        assert_eq!(dst, lan_pk);
+        let mut plain = [0u8; 256];
+        assert_eq!(lan_resp.on_recv(&data_frame, &mut plain).unwrap(), pkt);
+    }
+
+    #[tokio::test]
+    async fn tcp_direct_down_on_lan_peer_immediately_fails_over_to_relay_and_recovers() {
+        let (own, remote) = ordered_keys(25, 26);
+        let own_pub = PublicKey::from(&own);
+        let lan_addr = SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 30), 51820));
+        let recovered_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let recovered_addr = recovered_sock.local_addr().unwrap();
+
+        let (mut peer, mut responder, idx) = establish_session(&own, &remote, vec![lan_addr, recovered_addr]);
+        let pk = peer.pubkey;
+        let disco_key = peer.disco_key;
+        let (tcp_tx, _tcp_rx) = mpsc::channel(4);
+        peer.tcp_out = Some(tcp_tx);
+        peer.tcp_gen = 39;
+        peer.prefer_tcp = true;
+        peer.direct_addr = Some(lan_addr);
+
+        let TestRelay { out: relay_out, rx: mut relay_rx, _targets: _keep_targets } = available_relay();
+        let (tun_out, _tun_in) = mpsc::channel(16);
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut index_map = IndexTable::new(HashMap::from([(idx, pk)]), Arc::default(), 0);
+        index_map.confirm(idx, pk);
+        let mut state = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer],
+            index_map,
+            udp,
+            relay_out: Some(relay_out),
+            own_priv: own,
+            own_pub,
+            force_relay: false,
+            tun_out,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+
+        // Simulate the smoking-gun production event: `tcp-direct down` at roam time.
+        state.on_tcp_conn(pk, 39, None).await;
+        assert!(state.peers[0].tcp_out.is_none());
+        assert!(!state.peers[0].prefer_tcp);
+        assert_eq!(state.peers[0].direct_addr, None);
+        assert!(state.peers[0].prefer_relay);
+        assert!(state.peers[0].relay_pinned);
+        assert!(!state.peers[0].disco_validated);
+
+        let (dst, rekey) = relay_rx.try_recv().expect("expected relay rekey after tcp-direct down");
+        assert_eq!(dst, pk);
+        assert_eq!(rekey.first(), Some(&T_HANDSHAKE_INIT));
+
+        // Data traffic immediately flows over relay and decrypts on the peer.
+        let mut ebuf = [0u8; 2048];
+        let mut gso = crate::gso::GsoBatch::new();
+        let mut pkt = v4_pkt([100, 72, 16, 4]);
+        pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+        state.on_tun_egress(pk, &pkt, &mut ebuf, &mut gso).await;
+        let (dst, frame) = relay_rx.try_recv().expect("expected relayed data packet");
+        assert_eq!(dst, pk);
+        let mut plain = [0u8; 256];
+        assert_eq!(responder.on_recv(&frame, &mut plain).unwrap(), pkt);
+
+        // Bidirectional recovery: peer replies to our disco ping with a valid Pong,
+        // then delivers authenticated direct WG data, upgrading back off relay after min_pin.
+        let mut buf = [0u8; 512];
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), recovered_sock.recv_from(&mut buf))
+            .await
+            .unwrap()
+            .unwrap();
+        let (Disco::Ping { tx_id, .. }, _) = Disco::decode(buf[..n].strip_prefix(DISCO_MAGIC).unwrap()).unwrap() else {
+            panic!("expected disco ping");
+        };
+        let pong = auth_disco_dgram(&disco_key, &Disco::Pong { tx_id, observed: recovered_addr });
+        state.on_udp_in(recovered_addr, &pong, &mut ebuf).await;
+        assert!(state.peers[0].disco_validated);
+        assert_eq!(state.peers[0].direct_addr, Some(recovered_addr));
+
+        let direct_ka = responder.on_send(&[], &mut buf).unwrap().to_vec();
+        state.on_udp_in(recovered_addr, &direct_ka, &mut ebuf).await;
+        state.peers[0].pinned_at = Some(Instant::now() - Duration::from_secs(5));
+        state.on_tick(&mut ebuf).await;
+        assert!(!state.peers[0].relay_pinned);
+        assert!(!state.peers[0].prefer_relay);
+    }
+
+    #[tokio::test]
+    async fn one_way_direct_keepalive_cannot_break_relay_fallback() {
+        let (own, remote) = ordered_keys(35, 36);
+        let own_pub = PublicKey::from(&own);
+        let peer_sock = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = peer_sock.local_addr().unwrap();
+
+        let (mut peer, mut responder, idx) = establish_session(&own, &remote, vec![peer_addr]);
+        let pk = peer.pubkey;
+        peer.prefer_relay = true;
+        peer.relay_pinned = true;
+        peer.disco_validated = false;
+        peer.pinned_at = Some(Instant::now() - Duration::from_secs(10));
+        peer.last_recv_direct = None;
+
+        let TestRelay { out: relay_out, rx: mut relay_rx, _targets: _keep_targets } = available_relay();
+        let (tun_out, _tun_in) = mpsc::channel(16);
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let mut index_map = IndexTable::new(HashMap::from([(idx, pk)]), Arc::default(), 0);
+        index_map.confirm(idx, pk);
+        let mut state = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer],
+            index_map,
+            udp,
+            relay_out: Some(relay_out),
+            own_priv: own,
+            own_pub,
+            force_relay: false,
+            tun_out,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+
+        let mut wire = [0u8; 2048];
+        state.on_tick(&mut wire).await;
+
+        // Keepalive went over relay, and UDP saw ONLY disco ping (no raw WG T_DATA keepalive).
+        let (dst, relayed_ka) = relay_rx.try_recv().expect("expected keepalive on relay");
+        assert_eq!(dst, pk);
+        assert_eq!(relayed_ka.first(), Some(&T_DATA));
+        let (n, _) = tokio::time::timeout(Duration::from_secs(2), peer_sock.recv_from(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(wire[..n].starts_with(DISCO_MAGIC));
+        assert!(tokio::time::timeout(Duration::from_millis(50), peer_sock.recv_from(&mut wire)).await.is_err());
+
+        // Even if a one-way inbound UDP-direct WG packet arrives without bidirectional disco Pong,
+        // the peer stays safely pinned on relay.
+        let mut rbuf = [0u8; 256];
+        let one_way_ka = responder.on_send(&[], &mut rbuf).unwrap().to_vec();
+        state.on_udp_in(peer_addr, &one_way_ka, &mut wire).await;
+        state.on_tick(&mut wire).await;
+        assert!(state.peers[0].relay_pinned);
+        assert!(state.peers[0].prefer_relay);
+    }
+
+    #[tokio::test]
+    async fn rtt_poisoning_cannot_stall_liveness_relay_fallback() {
+        let (own, remote) = ordered_keys(45, 46);
+        let own_pub = PublicKey::from(&own);
+        let lan_addr = SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 40), 51820));
+        let (mut peer, _responder, idx) = establish_session(&own, &remote, vec![lan_addr]);
+
+        // An absurd handshake delay (e.g. peer offline for 30 minutes) must be ignored by note_rtt.
+        peer.init_sent_at = Some(Instant::now() - Duration::from_secs(1800));
+        peer.note_rtt();
+        assert_eq!(peer.rtt, None);
+
+        // Even with an artificially high RTT, liveness_dead is strictly bounded to LIVENESS_DEAD_MAX_SECS.
+        peer.rtt = Some(Duration::from_secs(600));
+        assert_eq!(peer.liveness_dead(), Duration::from_secs(crate::util::LIVENESS_DEAD_MAX_SECS));
+
+        peer.last_recv_direct = Some(Instant::now() - Duration::from_secs(crate::util::LIVENESS_DEAD_MAX_SECS + 1));
+        let TestRelay { out: relay_out, rx: mut relay_rx, _targets: _keep_targets } = available_relay();
+        let (tun_out, _tun_in) = mpsc::channel(16);
+        let mut state = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer],
+            index_map: IndexTable::new(HashMap::from([(idx, *PublicKey::from(&remote).as_bytes())]), Arc::default(), 0),
+            udp: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            relay_out: Some(relay_out),
+            own_priv: own,
+            own_pub,
+            force_relay: false,
+            tun_out,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+        let mut wire = [0u8; 2048];
+        state.on_tick(&mut wire).await;
+        assert!(state.peers[0].prefer_relay);
+        assert!(state.peers[0].relay_pinned);
+        assert!(relay_rx.try_recv().is_ok());
+    }
+
+    #[tokio::test]
+    async fn retransmitted_init_over_relay_replies_via_relay_and_silent_relay_peer_rekeys() {
+        let (init_key, resp_key) = ordered_keys(55, 56);
+        let init_pub = PublicKey::from(&init_key);
+        let resp_pub = PublicKey::from(&resp_key);
+        let dead_udp: SocketAddr = "198.51.100.77:51820".parse().unwrap();
+
+        let mut initiator = fp_crypto::RawCryptor::new::<fp_crypto_noise::Cryptor>();
+        let init_bytes = initiator.init_handshake(init_key.clone(), resp_pub).unwrap();
+
+        let resp_peer = Peer::fresh(*init_pub.as_bytes(), vec![dead_udp], false, PeerStat::new(vec![]), &resp_key);
+        let TestRelay { out: relay_out, rx: mut relay_rx, _targets: _keep_targets } = available_relay();
+        let (tun_out, _tun_in) = mpsc::channel(16);
+        let mut resp_state = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![resp_peer],
+            index_map: IndexTable::new(HashMap::new(), Arc::default(), 0),
+            udp: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            relay_out: Some(relay_out),
+            own_priv: resp_key,
+            own_pub: resp_pub,
+            force_relay: false,
+            tun_out,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+
+        // First INIT arrives over UDP-direct (response lost); responder has prefer_relay = false.
+        let mut wire = [0u8; 2048];
+        resp_state.on_udp_in(dead_udp, &init_bytes, &mut wire).await;
+        assert!(!resp_state.peers[0].prefer_relay);
+        assert!(relay_rx.try_recv().is_err());
+
+        // Initiator falls back to relay and retransmits the byte-identical INIT over relay.
+        resp_state.on_relay_in(*init_pub.as_bytes(), &init_bytes, &mut wire).await;
+        assert!(resp_state.peers[0].prefer_relay);
+        let (dst, resp_bytes) = relay_rx.try_recv().expect("expected retransmitted INIT reply via relay");
+        assert_eq!(dst, *init_pub.as_bytes());
+        assert_eq!(resp_bytes.first(), Some(&T_HANDSHAKE_RESP));
+        initiator.handle_handshake_response(&resp_bytes).unwrap();
+
+        // Silent peer already on relay must rekey with backoff even when relay_available == true.
+        let mut init_peer = Peer::fresh(*resp_pub.as_bytes(), vec![], false, PeerStat::new(vec![]), &init_key);
+        let now = Instant::now();
+        init_peer.handshaked = true;
+        init_peer.prefer_relay = true;
+        init_peer.last_recv = Some(now);
+        init_peer.handshake_at = Some(now);
+        assert!(!rekey_due(&init_peer, init_pub.as_bytes(), now, true));
+        assert!(rekey_due(&init_peer, init_pub.as_bytes(), now + Duration::from_secs(LIVENESS_DEAD_SECS + 1), true));
+    }
+
+    #[tokio::test]
+    async fn update_candidates_evicting_direct_addr_fails_over_to_relay_immediately() {
+        let (own, remote) = ordered_keys(65, 66);
+        let own_pub = PublicKey::from(&own);
+        let old_lan = SocketAddr::from((std::net::Ipv4Addr::new(10, 0, 0, 50), 51820));
+        let new_reflexive: SocketAddr = "203.0.113.55:51820".parse().unwrap();
+
+        let (mut peer, _responder, idx) = establish_session(&own, &remote, vec![old_lan]);
+        let pk = peer.pubkey;
+        let (tcp_tx, _tcp_rx) = mpsc::channel(4);
+        peer.tcp_out = Some(tcp_tx);
+
+        let TestRelay { out: relay_out, rx: _relay_rx, _targets: _keep_targets } = available_relay();
+        let (tun_out, _tun_in) = mpsc::channel(16);
+        let mut state = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer],
+            index_map: IndexTable::new(HashMap::from([(idx, pk)]), Arc::default(), 0),
+            udp: Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap()),
+            relay_out: Some(relay_out),
+            own_priv: own,
+            own_pub,
+            force_relay: false,
+            tun_out,
+            status: Arc::default(),
+            allowed: Arc::default(),
+        };
+
+        state.on_update_candidates(pk, vec![new_reflexive]).await;
+        assert_eq!(state.peers[0].direct_addr, None);
+        assert!(state.peers[0].tcp_out.is_none());
+        assert!(state.peers[0].prefer_relay);
+        assert!(state.peers[0].relay_pinned);
+        assert!(!state.peers[0].disco_validated);
+        assert_eq!(state.peers[0].candidates, vec![new_reflexive]);
     }
 
 }

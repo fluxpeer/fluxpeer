@@ -59,7 +59,7 @@ mod worker;
 use config::Config;
 use control::{fetch_relays, resolve_from_control, stun_query};
 use peer::{Peer, send_to_peer};
-use relay::{RelayIn, RelayOut, RelayTarget, relay_supervisor};
+use relay::{RelayIn, RelayOut, RelayTarget, relay_supervisor_with_roam};
 use tcp_direct::{TcpConn, TcpIn, tcp_direct_manager};
 use util::{hex32, le_u32, local_ipv4_toward, netmask_v4, url_host};
 
@@ -136,27 +136,76 @@ struct DirectoryRefresh {
     targets: tokio::sync::watch::Sender<Vec<RelayTarget>>,
     entries: Vec<control::RelayDir>,
     stun_pending: bool,
+    roam_endpoints_pending: bool,
     pending: Option<Vec<RelayTarget>>,
     stun: Option<(Arc<UdpSocket>, Arc<control::StunRefresh>, Vec<String>)>,
 }
 impl DirectoryRefresh {
     fn new(config: Config, targets: tokio::sync::watch::Sender<Vec<RelayTarget>>) -> Self {
-        Self { config, targets, entries: Vec::new(), stun_pending: false, pending: None, stun: None }
+        Self {
+            config,
+            targets,
+            entries: Vec::new(),
+            stun_pending: false,
+            roam_endpoints_pending: false,
+            pending: None,
+            stun: None,
+        }
     }
-    async fn refresh_stun(&self, entries: &[control::RelayDir]) -> std::io::Result<()> {
-        if !self.config.advertise.is_empty() { return Ok(()); }
-        let Some((udp, replies, advertised)) = &self.stun else { return Ok(()); };
-        let server = self.config.resolved_stun.or_else(|| self.config.stun_server.as_deref().and_then(|s| s.parse().ok())).or_else(|| entries.iter().find_map(|entry| entry.stun));
-        let Some(server) = server else { return Ok(()); };
-        let Some(observed) = replies.query(udp, server).await else {
-            tracing::warn!(%server, "refreshed STUN query did not yield a reflexive endpoint"); return Ok(());
+    async fn refresh_stun(&mut self, entries: &[control::RelayDir]) -> std::io::Result<()> {
+        if !self.config.advertise.is_empty() {
+            self.roam_endpoints_pending = false;
+            return Ok(());
+        }
+        let Some((udp, replies, advertised)) = &self.stun else {
+            self.roam_endpoints_pending = false;
+            return Ok(());
         };
+        let server = self.config.resolved_stun
+            .or_else(|| self.config.stun_server.as_deref().and_then(|s| s.parse().ok()))
+            .or_else(|| entries.iter().find_map(|entry| entry.stun));
+        let observed = match server {
+            Some(server) => {
+                let res = replies.query(udp, server).await;
+                if res.is_none() {
+                    tracing::warn!(%server, "refreshed STUN query did not yield a reflexive endpoint");
+                }
+                res
+            }
+            None => None,
+        };
+        if observed.is_none() && !self.roam_endpoints_pending {
+            return Ok(());
+        }
         let mut endpoints = advertised.clone();
-        let observed = observed.to_string();
-        if !endpoints.contains(&observed) { endpoints.push(observed); }
-        control::mk_client(&self.config).set_endpoints(&self.config.device_id, &endpoints).await.map_err(control::request_error)
+        if let Some(observed) = observed {
+            let observed = observed.to_string();
+            if !endpoints.contains(&observed) {
+                endpoints.push(observed);
+            }
+        }
+        if endpoints.is_empty() {
+            self.roam_endpoints_pending = false;
+            return Ok(());
+        }
+        control::mk_client(&self.config)
+            .set_endpoints(&self.config.device_id, &endpoints)
+            .await
+            .map_err(control::request_error)?;
+        self.roam_endpoints_pending = false;
+        tracing::info!(?endpoints, "refreshed endpoints at control-server");
+        Ok(())
     }
 
+}
+
+/// Tracks the host's local egress IPv4 so network handoffs (e.g. Wi-Fi → cellular
+/// hotspot) immediately reset the relay connection, invalidate stale private LAN
+/// endpoints, and re-advertise fresh reflexive/local endpoints.
+struct RoamTracker {
+    listen_port: u16,
+    last_local_ipv4: Option<Ipv4Addr>,
+    roam_tx: tokio::sync::watch::Sender<u64>,
 }
 
 /// Steady-state configuration reconcile. Polls the complete `device_config`
@@ -185,6 +234,7 @@ struct Reconciler {
     use_exit: Option<String>,
     relay_available: bool,
     directory: Option<DirectoryRefresh>,
+    roam: Option<RoamTracker>,
     desired: Vec<control::PeerInfo>,
     pending: Option<control::Snapshot>,
     self_exit: bool,
@@ -742,7 +792,61 @@ impl Reconciler {
         }
     }
 
+    async fn detect_local_roam(&mut self) {
+        if self.roam.is_none() {
+            return;
+        }
+        let probe_host = self
+            .host
+            .carrier_dns
+            .as_ref()
+            .and_then(|dns| dns.addresses.read().first().map(ToString::to_string))
+            .unwrap_or_else(|| self.host.control_host.clone());
+        let current = tokio::task::spawn_blocking(move || local_ipv4_toward(&probe_host))
+            .await
+            .ok()
+            .flatten();
+        self.handle_local_ip_probe(current).await;
+    }
+
+    async fn handle_local_ip_probe(&mut self, current: Option<Ipv4Addr>) {
+        let Some(tracker) = self.roam.as_mut() else {
+            return;
+        };
+        let changed = match (tracker.last_local_ipv4, current) {
+            (Some(prev), Some(next)) => prev != next,
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if !changed {
+            return;
+        }
+        let Some(new_ip) = current else {
+            return;
+        };
+        let old_ip = tracker.last_local_ipv4;
+        let listen_port = tracker.listen_port;
+        tracker.last_local_ipv4 = Some(new_ip);
+        tracker.roam_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        tracing::info!(
+            old = ?old_ip,
+            new = %new_ip,
+            "local egress IPv4 changed; failing over stale LAN endpoints and refreshing"
+        );
+        if let Some(directory) = self.directory.as_mut() {
+            if let Some((_, _, advertised)) = directory.stun.as_mut() {
+                *advertised = vec![format!("{new_ip}:{listen_port}")];
+            }
+            directory.stun_pending = true;
+            directory.roam_endpoints_pending = true;
+        }
+        for tx in &self.wtxs {
+            let _ = tx.send(worker::WorkerMsg::LocalRoam).await;
+        }
+    }
+
     async fn reconcile_tick(&mut self) -> ApplyResult {
+        self.detect_local_roam().await;
         if let Some(cache) = &self.host.carrier_cache {
             cache.begin_refresh();
             let runtime = self.host.runtime.lock();
@@ -783,7 +887,8 @@ impl Reconciler {
             && let Some(targets) = directory.pending.take()
         { directory.targets.send_replace(targets); }
         if effects.is_ok() && control_result.is_ok() && let Some(directory) = self.directory.as_mut() && directory.stun_pending {
-            match directory.refresh_stun(&directory.entries).await {
+            let entries = directory.entries.clone();
+            match directory.refresh_stun(&entries).await {
                 Ok(()) => directory.stun_pending = false,
                 Err(error) => {
                     control_result = Err(ApplyError::new(&["control", "STUN endpoints"], error.to_string()));
@@ -1023,6 +1128,26 @@ fn bind_reuse_udp(port: u16) -> std::io::Result<UdpSocket> {
     UdpSocket::from_std(sock.into())
 }
 
+/// Only treat a genuinely closed socket descriptor as fatal for the UDP reader;
+/// interface handoffs (Wi-Fi → hotspot) can produce transient OS errors such as
+/// ENETDOWN / ENETRESET / ECONNRESET that should not terminate UDP reception.
+fn is_fatal_udp_recv_error(error: &std::io::Error) -> bool {
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::EBADF)
+    }
+    #[cfg(windows)]
+    {
+        // WSAENOTSOCK (10038)
+        error.raw_os_error() == Some(10038)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = error;
+        false
+    }
+}
+
 /// Bring up the tunnels from a config FILE (desktop/server: we create the device).
 pub async fn run(cfg_path: &str) -> std::io::Result<()> {
     let cfg: Config = serde_json::from_slice(&std::fs::read(cfg_path)?)?;
@@ -1219,6 +1344,16 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
 
     // Advertised endpoints: explicit, else STUN reflexive (public, NAT-traversable)
     // + local IPv4 (for same-LAN peers). Disco probes all of them.
+    let probe_control_host = cfg
+        .carrier_dns
+        .as_ref()
+        .and_then(|dns| dns.addresses.read().first().map(ToString::to_string))
+        .map(Ok)
+        .unwrap_or_else(|| url_host(&cfg.control_server))?;
+    // The OS resolver may block; keep it off the cancellable engine future.
+    let startup_local_ip = tokio::task::spawn_blocking(move || local_ipv4_toward(&probe_control_host))
+        .await
+        .map_err(std::io::Error::other)?;
     let advertise: Vec<String> = if !cfg.advertise.is_empty() {
         cfg.advertise.clone()
     } else {
@@ -1229,10 +1364,7 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
             tracing::info!(%reflexive, "STUN: learned reflexive (public) address");
             a.push(reflexive.to_string());
         }
-        // The OS resolver may block; keep it off the cancellable engine future.
-        let control_host = cfg.carrier_dns.as_ref().and_then(|dns| dns.addresses.read().first().map(ToString::to_string))
-            .map(Ok).unwrap_or_else(|| url_host(&cfg.control_server))?;
-        if let Some(ip) = tokio::task::spawn_blocking(move || local_ipv4_toward(&control_host)).await.map_err(std::io::Error::other)? {
+        if let Some(ip) = startup_local_ip {
             a.push(format!("{ip}:{}", cfg.listen_port));
         }
         a
@@ -1359,17 +1491,29 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
     // Keep the channels alive even if initial DNS resolution found no relays.
     // A recovered directory feeds the same supervisor without restarting TUN.
     let (targets_tx, targets_rx) = tokio::sync::watch::channel(relay_targets);
+    let (roam_tx, roam_rx) = tokio::sync::watch::channel(0u64);
     let stun_replies = Arc::new(control::StunRefresh::default());
+    let local_advertise: Vec<String> = startup_local_ip
+        .map(|ip| format!("{ip}:{}", cfg.listen_port))
+        .into_iter()
+        .collect();
     let directory = Some({
         let mut refresh = DirectoryRefresh::new(cfg.clone(), targets_tx.clone());
         refresh.entries = relays_dir;
-        refresh.stun = Some((udp.clone(), stun_replies.clone(), advertise.clone()));
+        refresh.stun = Some((udp.clone(), stun_replies.clone(), local_advertise));
         refresh
     });
     let (app_in_tx, app_in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
     let (app_out_tx, app_out_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
     let relay_sender = RelayOut::new(app_out_tx, targets_rx.clone());
-    tasks.spawn(relay_supervisor(targets_rx, own_priv.clone(), app_out_rx, app_in_tx, cfg.carrier_cache.clone()));
+    tasks.spawn(relay_supervisor_with_roam(
+        targets_rx,
+        own_priv.clone(),
+        app_out_rx,
+        app_in_tx,
+        cfg.carrier_cache.clone(),
+        Some(roam_rx),
+    ));
     let (relay_in, relay_out): (Option<RelayIn>, Option<RelayOut>) = (Some(app_in_rx), Some(relay_sender));
 
     // --- Build per-peer state, partition across N workers, send first probe ---
@@ -1554,7 +1698,15 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
             'outer: loop {
                 let count = match batch.recv(&udp).await {
                     Ok(c) => c,
-                    Err(_) => break,
+                    Err(e) => {
+                        if is_fatal_udp_recv_error(&e) {
+                            tracing::error!(error = %e, "udp socket closed; reader exiting");
+                            break;
+                        }
+                        tracing::warn!(error = %e, "transient udp recv error; continuing");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
                 };
                 for i in 0..count {
                     let (data, from) = batch.get(i);
@@ -1704,6 +1856,11 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
             use_exit: cfg.use_exit.clone(),
             relay_available,
             directory,
+            roam: Some(RoamTracker {
+                listen_port: cfg.listen_port,
+                last_local_ipv4: startup_local_ip,
+                roam_tx,
+            }),
             desired: desired_peers,
             pending: None,
             self_exit: r.self_exit,
@@ -2156,7 +2313,7 @@ mod exit_contract_tests {
             allowed: Arc::new(arc_swap::ArcSwap::from_pointee(worker::RouteTable::default().with_peer(old.pubkey, 0, &old.allowed_ips))),
             status_reg: reg, wtxs: vec![tx], ordinal: 1,
             known: KnownPeers::from([(old.pubkey, (0, old.candidates.clone(), old.allowed_ips.clone()))]),
-            desired_epoch: 1, apply_status: Arc::default(), host: Arc::new(host), use_exit: None, relay_available: false, directory: None,
+            desired_epoch: 1, apply_status: Arc::default(), host: Arc::new(host), use_exit: None, relay_available: false, directory: None, roam: None,
             desired: vec![old], pending: Some(control::Snapshot { platform: serde_json::Value::Null, epoch: 2, peers: vec![new], self_exit: false }), self_exit: false,
         }
     }
@@ -2340,7 +2497,7 @@ mod exit_contract_tests {
             allowed: Arc::new(arc_swap::ArcSwap::from_pointee(worker::RouteTable::default().with_peer(old.pubkey, 0, &old.allowed_ips))),
             status_reg: reg, wtxs: vec![tx], ordinal: 1,
             known: KnownPeers::from([(old.pubkey, (0, old.candidates.clone(), old.allowed_ips.clone()))]),
-            desired_epoch: 1, apply_status: Arc::default(), host: Arc::new(test_host()), use_exit: None, relay_available: false, directory: None,
+            desired_epoch: 1, apply_status: Arc::default(), host: Arc::new(test_host()), use_exit: None, relay_available: false, directory: None, roam: None,
             desired: vec![old.clone()], pending: Some(control::Snapshot { platform: serde_json::Value::Null, epoch: 2, peers: vec![new.clone()], self_exit: false }), self_exit: false,
         };
         r.apply_status.lock().complete(1, Ok(()));
@@ -2615,6 +2772,67 @@ mod exit_contract_tests {
         reader.await.unwrap(); fixture.await.unwrap(); server.abort();
         refresh.config.advertise.push("192.0.2.9:9876".into());
         refresh.refresh_stun(&entries).await.unwrap(); // Explicit advertisements skip query/report.
+    }
+
+    #[tokio::test]
+    async fn local_roam_evicts_stale_lan_endpoint_and_signals_workers_and_relay() {
+        let saved = Arc::new(parking_lot::Mutex::new(serde_json::Value::Null));
+        let captured = saved.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/api/v1/devices/dev-roam/endpoints",
+            axum::routing::post(move |axum::Json(body): axum::Json<serde_json::Value>| {
+                let captured = captured.clone();
+                async move {
+                    *captured.lock() = body;
+                    axum::http::StatusCode::NO_CONTENT
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap(); });
+
+        let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let replies = Arc::new(control::StunRefresh::default());
+        let old_lan = Ipv4Addr::new(10, 0, 0, 10);
+        let new_hotspot = Ipv4Addr::new(172, 16, 0, 6);
+        let (targets, _rx) = tokio::sync::watch::channel(vec![]);
+        let (roam_tx, mut roam_rx) = tokio::sync::watch::channel(0u64);
+        let mut cfg = directory_config(Some("192.0.2.1:443"), false);
+        cfg.device_id = "dev-roam".into();
+        cfg.control_server = format!("http://{address}");
+        cfg.listen_port = 51820;
+
+        let mut refresh = DirectoryRefresh::new(cfg, targets);
+        refresh.stun = Some((udp, replies, vec![format!("{old_lan}:51820")]));
+
+        let (wtx, mut wrx) = mpsc::channel(4);
+        let p = peer(1, "192.0.2.2:51820", &["100.72.16.2/32"]);
+        let mut reconciler = test_reconciler(test_host(), p.clone(), p, wtx);
+        reconciler.directory = Some(refresh);
+        reconciler.roam = Some(RoamTracker {
+            listen_port: 51820,
+            last_local_ipv4: Some(old_lan),
+            roam_tx,
+        });
+
+        // Unchanged local IP is a no-op.
+        reconciler.handle_local_ip_probe(Some(old_lan)).await;
+        assert!(wrx.try_recv().is_err());
+        assert_eq!(*roam_rx.borrow(), 0);
+
+        // Local IP changes (LAN → hotspot): relay wakes, worker receives LocalRoam,
+        // and stale LAN endpoint is replaced even when STUN is unavailable.
+        reconciler.handle_local_ip_probe(Some(new_hotspot)).await;
+        assert!(matches!(wrx.try_recv(), Ok(worker::WorkerMsg::LocalRoam)));
+        assert_eq!(*roam_rx.borrow_and_update(), 1);
+        let dir = reconciler.directory.as_mut().unwrap();
+        assert!(dir.stun_pending);
+        assert!(dir.roam_endpoints_pending);
+        dir.refresh_stun(&[]).await.unwrap();
+        assert_eq!(saved.lock()["endpoints"], serde_json::json!([format!("{new_hotspot}:51820")]));
+        assert!(!dir.roam_endpoints_pending);
+        server.abort();
     }
 
 }

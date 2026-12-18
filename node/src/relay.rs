@@ -325,15 +325,27 @@ pub(crate) async fn dial_relay(t: &RelayTarget, own_priv: &StaticSecret) -> std:
 }
 
 /// Keep exactly one relay connection alive, failing over across `targets` when a
-/// dial fails or an active connection drops. Bridges the per-connection channels
-/// to the app's stable `app_in`/`app_out` so the data-plane loop is oblivious to
-/// reconnects. Returns only when the app shuts down (its channels close).
+/// dial fails, an active connection drops, or a local network roam occurs. Bridges
+/// the per-connection channels to the app's stable `app_in`/`app_out` so the
+/// data-plane loop is oblivious to reconnects. Returns only when the app shuts down.
+#[cfg(test)]
 pub(crate) async fn relay_supervisor(
+    targets: tokio::sync::watch::Receiver<Vec<RelayTarget>>,
+    own_priv: StaticSecret,
+    app_out_rx: mpsc::Receiver<([u8; 32], Vec<u8>)>,
+    app_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
+    carriers: Option<std::sync::Arc<crate::carriers::Cache>>,
+) {
+    relay_supervisor_with_roam(targets, own_priv, app_out_rx, app_in_tx, carriers, None).await;
+}
+
+pub(crate) async fn relay_supervisor_with_roam(
     mut targets: tokio::sync::watch::Receiver<Vec<RelayTarget>>,
     own_priv: StaticSecret,
     mut app_out_rx: mpsc::Receiver<([u8; 32], Vec<u8>)>,
     app_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
     carriers: Option<std::sync::Arc<crate::carriers::Cache>>,
+    mut roam: Option<tokio::sync::watch::Receiver<u64>>,
 ) {
     let mut idx = 0usize;
     let mut auth_backoff = AuthBackoff::default();
@@ -376,12 +388,27 @@ pub(crate) async fn relay_supervisor(
                 retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
                 tokio::select! {
                     _ = tokio::time::sleep(delay) => {},
+                    roamed = async {
+                        match roam.as_mut() {
+                            Some(rx) => rx.changed().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        if roamed.is_ok() {
+                            if let Some(rx) = roam.as_mut() {
+                                let _ = *rx.borrow_and_update();
+                            }
+                            retry_delay = Duration::from_millis(500);
+                            tracing::info!(addr = %t.addr, "local roam detected during relay backoff; retrying immediately");
+                        }
+                    }
                     _ = app_in_tx.closed() => return,
                 }
                 continue;
             }
         };
         let mut app_gone = false;
+        let mut roamed_now = false;
         loop {
             tokio::select! {
                 changed = targets.changed() => {
@@ -392,6 +419,22 @@ pub(crate) async fn relay_supervisor(
                     let snapshot = targets.borrow_and_update();
                     if !snapshot.contains(&t) {
                         tracing::info!(addr = %t.addr, "relay target removed from directory; switching");
+                        break;
+                    }
+                }
+                roamed = async {
+                    match roam.as_mut() {
+                        Some(rx) => rx.changed().await,
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    if roamed.is_ok() {
+                        if let Some(rx) = roam.as_mut() {
+                            let _ = *rx.borrow_and_update();
+                        }
+                        roamed_now = true;
+                        retry_delay = Duration::from_millis(500);
+                        tracing::info!(addr = %t.addr, "local network roam detected; reconnecting relay");
                         break;
                     }
                 }
@@ -423,7 +466,9 @@ pub(crate) async fn relay_supervisor(
         if app_gone {
             return;
         }
-        tokio::time::sleep(Duration::from_millis(500)).await; // backoff before failover dial
+        if !roamed_now {
+            tokio::time::sleep(Duration::from_millis(500)).await; // backoff before failover dial
+        }
     }
 }
 
@@ -507,6 +552,64 @@ mod tests {
         assert!(validate_server_info(&RelayFrame::ServerInfo { protocol_version: 1 }.encode()).is_err());
         assert!(validate_server_info(&RelayFrame::Ping { data: [0; 8] }.encode()).is_err());
         assert!(validate_server_info(&RelayFrame::ServerInfo { protocol_version: 2 }.encode()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn relay_supervisor_reconnects_immediately_on_roam_signal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (accepted_tx, mut accepted_rx) = mpsc::channel::<usize>(4);
+        let fixture = tokio::spawn(async move {
+            let server = fluxpeer_relay_server::auth::ServerAuth::new(StaticSecret::from([123; 32]));
+            for conn_no in 1..=2usize {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let _session = server.plain(&mut stream).await.unwrap();
+                let mut req = [0; 41];
+                stream.read_exact(&mut req).await.unwrap();
+                stream
+                    .write_all(&RelayFrame::ServerInfo { protocol_version: RELAY_PROTOCOL_VERSION }.encode())
+                    .await
+                    .unwrap();
+                accepted_tx.send(conn_no).await.unwrap();
+                if conn_no == 2 {
+                    stream
+                        .write_all(&RelayFrame::RecvPacket { src: [9; 32], payload: b"after-roam".to_vec() }.encode())
+                        .await
+                        .unwrap();
+                }
+                tokio::spawn(async move {
+                    let _ = tokio::io::copy(&mut stream, &mut tokio::io::sink()).await;
+                });
+            }
+        });
+        let (_targets, updates) = tokio::sync::watch::channel(vec![RelayTarget {
+            addr,
+            anytls: false,
+            bond: false,
+            bond_links: None,
+            node_id: "edge".into(),
+            public_key: Some(PublicKey::from(&StaticSecret::from([123; 32])).to_bytes()),
+        }]);
+        let (roam_tx, roam_rx) = tokio::sync::watch::channel(0u64);
+        let (app_out, outgoing) = mpsc::channel(8);
+        let (incoming, mut app_in) = mpsc::channel(8);
+        let supervisor = tokio::spawn(relay_supervisor_with_roam(
+            updates,
+            StaticSecret::from([1; 32]),
+            outgoing,
+            incoming,
+            None,
+            Some(roam_rx),
+        ));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), accepted_rx.recv()).await.unwrap(), Some(1));
+        roam_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
+        assert_eq!(tokio::time::timeout(Duration::from_secs(2), accepted_rx.recv()).await.unwrap(), Some(2));
+        let received = tokio::time::timeout(Duration::from_secs(2), app_in.recv()).await.unwrap().unwrap();
+        assert_eq!(received, ([9; 32], b"after-roam".to_vec()));
+        drop(app_out);
+        drop(app_in);
+        tokio::time::timeout(Duration::from_secs(2), supervisor).await.unwrap().unwrap();
+        fixture.await.unwrap();
     }
 
 }
