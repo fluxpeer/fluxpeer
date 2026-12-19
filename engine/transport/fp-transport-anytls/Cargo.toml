@@ -53,3 +53,5 @@ portable-atomic = { workspace = true }
 tracing-subscriber = { workspace = true }
 tokio = { workspace = true, features = ["full"] }
 rand = { workspace = true }
+fp-crypto = { workspace = true }
+fp-crypto-noise = { workspace = true }
