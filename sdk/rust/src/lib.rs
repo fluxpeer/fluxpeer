@@ -17,10 +17,23 @@ pub fn valid_relay_identity(value: &str) -> bool {
 /// Build the device-import list from a parsed wg.conf: the `[Interface]` as one device
 /// (unless `skip_interface`), then each `[Peer]`. Returns `(devices, warnings)` suitable
 /// for [`Client::import_devices`]. The interface's private key is never sent — only its
-/// derived public key.
+/// derived public key. Peers carrying `PresharedKey` produce an explicit warning because
+/// WireGuard preshared keys are not preserved or uploaded by control-plane import.
 pub fn build_import_devices(conf: &wgconf::WgConf, default_name: &str, skip_interface: bool) -> Result<(Vec<Value>, Vec<String>)> {
+    build_import_devices_checked(conf, default_name, skip_interface, false)
+}
+
+/// Like [`build_import_devices`], with an optional non-interactive rejection guard for
+/// configs containing WireGuard `PresharedKey` entries (`reject_preshared_key = true`).
+pub fn build_import_devices_checked(
+    conf: &wgconf::WgConf,
+    default_name: &str,
+    skip_interface: bool,
+    reject_preshared_key: bool,
+) -> Result<(Vec<Value>, Vec<String>)> {
     let mut devices = Vec::new();
     let mut warnings = Vec::new();
+    let mut psk_peers = Vec::new();
 
     if !skip_interface {
         let priv_b64 = conf
@@ -54,6 +67,12 @@ pub fn build_import_devices(conf: &wgconf::WgConf, default_name: &str, skip_inte
             .clone()
             .unwrap_or_else(|| format!("imported-{}", short_key(pubkey)));
         let pubkey = key::normalize(pubkey).context("invalid peer public key")?;
+        if peer.has_preshared_key {
+            psk_peers.push(name.clone());
+            warnings.push(format!(
+                "peer \"{name}\" defines PresharedKey — fluxpeer import does not preserve or upload WireGuard PresharedKey"
+            ));
+        }
         if peer.allowed_ips.is_empty() {
             warnings.push(format!("peer \"{name}\" has no AllowedIPs — imported with no fixed address"));
         }
@@ -64,6 +83,12 @@ pub fn build_import_devices(conf: &wgconf::WgConf, default_name: &str, skip_inte
             "address_v6": wgconf::first_v6(&peer.allowed_ips),
             "endpoints": peer.endpoint.clone().map(|e| vec![e]).unwrap_or_default(),
         }));
+    }
+    if reject_preshared_key && !psk_peers.is_empty() {
+        anyhow::bail!(
+            "refusing import because peer(s) define WireGuard PresharedKey which import cannot preserve: {}",
+            psk_peers.join(", ")
+        );
     }
     Ok((devices, warnings))
 }
@@ -100,6 +125,27 @@ mod import_test {
         let (peers_only, _) = build_import_devices(&conf, "wg0.conf", true).unwrap();
         assert_eq!(peers_only.len(), 1);
         assert_eq!(peers_only[0]["name"], "laptop");
+    }
+
+    #[test]
+    fn build_import_devices_warns_and_can_reject_preshared_key_without_leaking_secret() {
+        let psk_secret = "SUPERSECRETPSKVALUE1234567890abcdefghijkl=";
+        let conf = wgconf::parse(&format!(
+            "[Interface]\n# hub\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.1/24\n\n# laptop\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nPresharedKey = {psk_secret}\nAllowedIPs = 10.0.0.5/32\n"
+        ))
+        .unwrap();
+
+        let (devs, warns) = build_import_devices(&conf, "wg0.conf", false).unwrap();
+        assert_eq!(devs.len(), 2);
+        assert!(warns.iter().any(|w| w.contains("PresharedKey") && w.contains("laptop")), "{warns:?}");
+        let serialized_devs = serde_json::to_string(&devs).unwrap();
+        assert!(!serialized_devs.contains(psk_secret), "PSK secret leaked into payload");
+        assert!(warns.iter().all(|w| !w.contains(psk_secret)), "PSK secret leaked into warnings");
+
+        let err = build_import_devices_checked(&conf, "wg0.conf", false, true).unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("PresharedKey") && msg.contains("laptop"), "{msg}");
+        assert!(!msg.contains(psk_secret), "PSK secret leaked into error");
     }
 }
 

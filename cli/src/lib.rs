@@ -69,6 +69,9 @@ pub enum Command {
         /// Don't register the `[Interface]` itself as a device (peers only).
         #[arg(long)]
         skip_interface: bool,
+        /// Fail non-interactively instead of warning if any `[Peer]` defines `PresharedKey`.
+        #[arg(long)]
+        reject_preshared_key: bool,
     },
 }
 
@@ -192,8 +195,8 @@ fn resolve_server(explicit: Option<&str>, directory: &std::path::Path) -> Result
 
 /// Execute a parsed CLI invocation, printing JSON results to stdout.
 pub async fn run(cli: Cli) -> Result<()> {
-    if let Command::Import { files, network, dry_run: true, skip_interface } = &cli.command {
-        return import(None, files, network.as_deref(), true, *skip_interface).await;
+    if let Command::Import { files, network, dry_run: true, skip_interface, reject_preshared_key } = &cli.command {
+        return import(None, files, network.as_deref(), true, *skip_interface, *reject_preshared_key).await;
     }
     let selected = explicit_server(cli.server)?;
     let explicit = selected.is_some();
@@ -250,7 +253,8 @@ pub async fn run(cli: Cli) -> Result<()> {
             network,
             dry_run,
             skip_interface,
-        } => import(Some(&client), &files, network.as_deref(), dry_run, skip_interface).await?,
+            reject_preshared_key,
+        } => import(Some(&client), &files, network.as_deref(), dry_run, skip_interface, reject_preshared_key).await?,
     }
     Ok(())
 }
@@ -299,7 +303,14 @@ fn collect_sources(files: &[String]) -> Result<Vec<Source>> {
     Ok(out)
 }
 
-async fn import(client: Option<&Client>, files: &[String], network: Option<&str>, dry_run: bool, skip_interface: bool) -> Result<()> {
+async fn import(
+    client: Option<&Client>,
+    files: &[String],
+    network: Option<&str>,
+    dry_run: bool,
+    skip_interface: bool,
+    reject_preshared_key: bool,
+) -> Result<()> {
     let sources = collect_sources(files)?;
     if sources.is_empty() {
         anyhow::bail!("no wg.conf input found (pass file(s), a directory, or `-` for stdin)");
@@ -311,7 +322,7 @@ async fn import(client: Option<&Client>, files: &[String], network: Option<&str>
 
     for src in &sources {
         let conf = wgconf::parse(&src.text).with_context(|| format!("parsing {}", src.name))?;
-        let (devices, warnings) = build_import_devices(&conf, &src.name, skip_interface)?;
+        let (devices, warnings) = fluxpeer_sdk::build_import_devices_checked(&conf, &src.name, skip_interface, reject_preshared_key)?;
         // `[Interface]` comment names the network; else the file/stdin name.
         let net_name = conf.interface.name.clone().unwrap_or_else(|| src.name.clone());
         let target_desc = match network {
@@ -453,21 +464,64 @@ mod test {
 
     #[test]
     fn parses_import_with_flags() {
-        let cli = Cli::try_parse_from(["fp", "import", "wg0.conf", "--network", "net-1", "--dry-run", "--skip-interface"]).unwrap();
+        let cli = Cli::try_parse_from([
+            "fp",
+            "import",
+            "wg0.conf",
+            "--network",
+            "net-1",
+            "--dry-run",
+            "--skip-interface",
+            "--reject-preshared-key",
+        ])
+        .unwrap();
         match cli.command {
             Command::Import {
                 files,
                 network,
                 dry_run,
                 skip_interface,
+                reject_preshared_key,
             } => {
                 assert_eq!(files, vec!["wg0.conf"]);
                 assert_eq!(network.as_deref(), Some("net-1"));
                 assert!(dry_run);
                 assert!(skip_interface);
+                assert!(reject_preshared_key);
             }
             _ => panic!("wrong subcommand"),
         }
+    }
+
+    #[tokio::test]
+    async fn import_dry_run_rejects_preshared_key_when_requested() {
+        let dir = std::env::temp_dir().join(format!("fp-cli-psk-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("wg0.conf");
+        std::fs::write(
+            &path,
+            "[Interface]\n# hub\nPrivateKey = AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=\nAddress = 10.0.0.1/24\n\n# laptop\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nPresharedKey = SUPERSECRETPSKVALUE1234567890abcdefghijkl=\nAllowedIPs = 10.0.0.5/32\n",
+        )
+        .unwrap();
+        let path_str = path.to_string_lossy().to_string();
+
+        // Default dry-run succeeds (emits warning to stderr).
+        let ok_cli = Cli::try_parse_from(["fp", "import", &path_str, "--dry-run"]).unwrap();
+        assert!(run(ok_cli).await.is_ok());
+
+        // --reject-preshared-key fails non-interactively without contacting any server.
+        let reject_cli = Cli::try_parse_from([
+            "fp",
+            "import",
+            &path_str,
+            "--dry-run",
+            "--reject-preshared-key",
+        ])
+        .unwrap();
+        let err = run(reject_cli).await.unwrap_err().to_string();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(err.contains("PresharedKey"), "{err}");
+        assert!(!err.contains("SUPERSECRETPSKVALUE"), "PSK leaked into CLI error: {err}");
     }
 
     #[test]

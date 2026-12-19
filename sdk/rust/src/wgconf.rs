@@ -14,7 +14,7 @@ use anyhow::{Result, anyhow, bail};
 use base64::Engine;
 
 /// The `[Interface]` section (this device).
-#[derive(Debug, Default, Clone)]
+#[derive(Default, Clone)]
 pub struct WgInterface {
     /// base64 x25519 private key (stays local; we only ship the derived pubkey).
     pub private_key: Option<String>,
@@ -27,6 +27,19 @@ pub struct WgInterface {
     pub name: Option<String>,
 }
 
+impl std::fmt::Debug for WgInterface {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WgInterface")
+            .field("private_key", &self.private_key.as_ref().map(|_| "<redacted>"))
+            .field("address", &self.address)
+            .field("listen_port", &self.listen_port)
+            .field("dns", &self.dns)
+            .field("mtu", &self.mtu)
+            .field("name", &self.name)
+            .finish()
+    }
+}
+
 /// A `[Peer]` section (a remote device).
 #[derive(Debug, Default, Clone)]
 pub struct WgPeer {
@@ -36,6 +49,9 @@ pub struct WgPeer {
     /// Reachable `ip:port` (the peer's own endpoint), if pinned.
     pub endpoint: Option<String>,
     pub persistent_keepalive: Option<u16>,
+    /// Whether the WireGuard peer defined a non-empty `PresharedKey`.
+    /// The secret value itself is never stored or uploaded during import.
+    pub has_preshared_key: bool,
     /// A leading `# comment` naming this peer device, if present.
     pub name: Option<String>,
 }
@@ -141,7 +157,10 @@ pub fn parse(input: &str) -> Result<WgConf> {
                     "persistentkeepalive" => {
                         p.persistent_keepalive = Some(val.parse().map_err(|_| anyhow!("bad PersistentKeepalive: {val}"))?)
                     }
-                    _ => {} // ignore PresharedKey/etc.
+                    "presharedkey" if !val.is_empty() => {
+                        p.has_preshared_key = true;
+                    }
+                    _ => {} // ignore unsupported peer directives
                 }
             }
         }
@@ -265,5 +284,21 @@ AllowedIPs = 10.0.0.6/32
     fn case_insensitive_keys_and_sections() {
         let c = parse("[interface]\nprivatekey = abc=\nADDRESS = 10.0.0.1/24\n").unwrap();
         assert_eq!(c.interface.address, vec!["10.0.0.1/24"]);
+    }
+
+    #[test]
+    fn detects_preshared_key_without_retaining_secret_and_redacts_private_key_debug() {
+        let priv_secret = "PRIVSECRETVALUE1234567890abcdefghijklmnop=";
+        let psk_secret = "PSKSECRETVALUE1234567890abcdefghijklmnopq=";
+        let input = format!(
+            "[Interface]\nPrivateKey = {priv_secret}\nAddress = 10.0.0.1/24\n\n# peer-a\n[Peer]\nPublicKey = xTIBA5rboUvnH4htodjb6e697QjLERt1NAB4mZqp8Dg=\nPresharedKey = {psk_secret}\nAllowedIPs = 10.0.0.2/32\n\n# peer-b\n[Peer]\nPublicKey = wH1B6lT5p2Hh3mGq9bXy0cZ4dE6fGhI8jKlMnOpQrS=\nAllowedIPs = 10.0.0.3/32\n"
+        );
+        let c = parse(&input).unwrap();
+        assert!(c.peers[0].has_preshared_key);
+        assert!(!c.peers[1].has_preshared_key);
+        let dbg = format!("{c:?}");
+        assert!(dbg.contains("<redacted>"), "{dbg}");
+        assert!(!dbg.contains(priv_secret), "PrivateKey leaked in Debug: {dbg}");
+        assert!(!dbg.contains(psk_secret), "PresharedKey leaked in Debug: {dbg}");
     }
 }

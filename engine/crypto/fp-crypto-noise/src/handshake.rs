@@ -219,8 +219,8 @@ pub(crate) struct NoiseParams {
     static_shared: x25519::SharedSecret,
     /// A pre-computation of HASH("mac1----", peer_static_public) for this peer
     sending_mac1_key: [u8; KEY_LEN],
-    /// An optional preshared key
-    preshared_key: Option<[u8; KEY_LEN]>,
+    /// An optional preshared key (zeroized on drop, never printed in Debug)
+    preshared_key: Option<Zeroizing<[u8; KEY_LEN]>>,
 }
 
 impl std::fmt::Debug for NoiseParams {
@@ -231,7 +231,7 @@ impl std::fmt::Debug for NoiseParams {
             .field("peer_static_public", &self.peer_static_public)
             .field("static_shared", &"<redacted>")
             .field("sending_mac1_key", &self.sending_mac1_key)
-            .field("preshared_key", &self.preshared_key)
+            .field("preshared_key", &self.preshared_key.as_ref().map(|_| "<redacted>"))
             .finish()
     }
 }
@@ -249,7 +249,7 @@ impl std::fmt::Debug for HandshakeInitSentState {
         f.debug_struct("HandshakeInitSentState")
             .field("local_index", &self.local_index)
             .field("hash", &self.hash)
-            .field("chaining_key", &self.chaining_key)
+            .field("chaining_key", &"<redacted>")
             .field("ephemeral_private", &"<redacted>")
             .field("time_sent", &self.time_sent)
             .finish()
@@ -343,7 +343,7 @@ impl NoiseParams {
             peer_static_public,
             static_shared,
             sending_mac1_key: initial_sending_mac_key,
-            preshared_key,
+            preshared_key: preshared_key.map(Zeroizing::new),
         }
     }
 }
@@ -496,7 +496,7 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = b2s_hmac(&chaining_key, &self.params.preshared_key.unwrap_or([0u8; 32])[..]);
+        let temp = b2s_hmac(&chaining_key, &self.params.preshared_key.as_deref().copied().unwrap_or([0u8; 32])[..]);
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
@@ -689,7 +689,7 @@ impl Handshake {
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp = HMAC(responder.chaining_key, preshared_key)
-        let temp = b2s_hmac(&chaining_key, &self.params.preshared_key.unwrap_or([0u8; 32])[..]);
+        let temp = b2s_hmac(&chaining_key, &self.params.preshared_key.as_deref().copied().unwrap_or([0u8; 32])[..]);
         // responder.chaining_key = HMAC(temp, 0x1)
         chaining_key = b2s_hmac(&temp, &[0x01]);
         // temp2 = HMAC(temp, responder.chaining_key || 0x2)
@@ -803,5 +803,22 @@ mod tests {
         eprintln!("encrypted_nothing: {:?}", encrypted_nothing);
 
         aead_chacha20_open(&mut [], &key, counter, &encrypted_nothing, &aad).expect("Should open what we just sealed");
+    }
+
+    #[test]
+    fn noise_params_debug_redacts_preshared_key() {
+        let local_priv = x25519::StaticSecret::from([11u8; 32]);
+        let local_pub = x25519::PublicKey::from(&local_priv);
+        let peer_pub = x25519::PublicKey::from(&x25519::StaticSecret::from([22u8; 32]));
+        let sentinel_psk = [213u8; KEY_LEN];
+
+        let with_psk = NoiseParams::new(local_priv.clone(), local_pub, peer_pub, Some(sentinel_psk));
+        let dbg_with_psk = format!("{with_psk:?}");
+        assert!(dbg_with_psk.contains("preshared_key: Some(\"<redacted>\")"), "{dbg_with_psk}");
+        assert!(!dbg_with_psk.contains("213, 213, 213"), "raw PSK bytes leaked in Debug: {dbg_with_psk}");
+
+        let without_psk = NoiseParams::new(local_priv, local_pub, peer_pub, None);
+        let dbg_without_psk = format!("{without_psk:?}");
+        assert!(dbg_without_psk.contains("preshared_key: None"), "{dbg_without_psk}");
     }
 }
