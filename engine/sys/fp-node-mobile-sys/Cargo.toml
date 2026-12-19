@@ -13,6 +13,8 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 fluxpeer-node = { path = "../../../node" }
+fp-protocol = { workspace = true }
+fp-transport-anytls = { path = "../../transport/fp-transport-anytls" }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "net", "sync", "time", "macros"] }
 parking_lot = "0.12"
 tracing = { workspace = true }

@@ -1201,6 +1201,8 @@ name = "fp-node-mobile-sys"
 version = "0.1.0"
 dependencies = [
  "fluxpeer-node",
+ "fp-protocol",
+ "fp-transport-anytls",
  "jni",
  "parking_lot",
  "serde_json",

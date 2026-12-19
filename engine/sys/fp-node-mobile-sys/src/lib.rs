@@ -15,5 +15,8 @@ mod android;
 #[cfg(any(target_os = "android", target_os = "ios", test))]
 mod runtime;
 
+#[cfg(any(target_os = "android", target_os = "ios", test))]
+mod security;
+
 #[cfg(any(target_os = "ios", all(test, unix)))]
 mod ios;
