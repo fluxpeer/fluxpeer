@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: BSD-3-Clause
-//! Single source of truth for fluxpeer data-plane, relay, and coordination
-//! protocol version constants (see `api-schema/PROTOCOL_VERSIONING.md`).
+//! Single source of truth for fluxpeer data-plane, relay, coordination protocol
+//! version constants, and security policy contracts (see `api-schema/PROTOCOL_VERSIONING.md`
+//! and `docs/adr/ADR-01-security-policy-and-errors.md`).
+
+pub mod security;
 
 /// Sentinel for a peer that predates explicit protocol versioning.
 pub const PROTOCOL_VERSION_UNKNOWN: u32 = 0;
