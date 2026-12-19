@@ -19,6 +19,7 @@ members = [
     "engine/net/fp-path",
     "engine/net/fp-netcheck",
     # core + sys
+    "engine/core/fp-protocol",
     "engine/core/fp-node-core",
     "engine/sys/fp-node-server-sys",
     "engine/sys/fp-node-client-sys",
@@ -38,6 +39,7 @@ exclude = [
 
 [workspace.package]
 edition = "2024"
+license = "BSD-3-Clause"
 
 [workspace.dependencies]
 # async runtime
@@ -112,6 +114,7 @@ fp-transport-anytls = { path = "engine/transport/fp-transport-anytls" }
 fp-transport-tcp-bond = { path = "engine/transport/fp-transport-tcp-bond" }
 fp-tun = { path = "engine/net/fp-tun" }
 fp-conhash = { path = "engine/net/fp-conhash" }
+fp-protocol = { path = "engine/core/fp-protocol" }
 fp-node-core = { path = "engine/core/fp-node-core" }
 fp-node-server-sys = { path = "engine/sys/fp-node-server-sys" }
 fp-node-client-sys = { path = "engine/sys/fp-node-client-sys" }

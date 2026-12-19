@@ -3,7 +3,7 @@ use super::*;
 use axum::{body::Body, extract::{Json, WebSocketUpgrade, ws::Message}, http::Request, routing::{get, post}};
 use futures_util::{SinkExt, StreamExt};
 use http_body_util::BodyExt;
-use std::{io::{Read, Seek}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 #[test]
 fn timeout_configuration_is_bounded_and_has_a_safe_default() {
@@ -17,11 +17,7 @@ fn timeout_configuration_is_bounded_and_has_a_safe_default() {
 
 #[tokio::test]
 async fn deadline_covers_body_and_handler_and_logs_only_safe_metadata() {
-    let capture = tempfile::tempfile().unwrap();
-    let mut reader = capture.try_clone().unwrap();
-    let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
-        .with_max_level(tracing::Level::ERROR).with_writer(move || capture.try_clone().unwrap()).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut log = crate::test_log::Capture::start(tracing::Level::ERROR).await;
     let app = apply(Router::new()
         .route("/invites/:code", post(|| async { std::future::pending::<StatusCode>().await }))
         .route("/body", post(|Json(_): Json<serde_json::Value>| async { StatusCode::OK })), Duration::from_millis(30));
@@ -35,8 +31,8 @@ async fn deadline_covers_body_and_handler_and_logs_only_safe_metadata() {
         assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
         assert!(response.into_body().collect().await.unwrap().to_bytes().is_empty());
     }
-    reader.rewind().unwrap();
-    let mut output = String::new(); reader.read_to_string(&mut output).unwrap();
+    let output = log.output();
+    drop(log);
     assert_eq!(output.matches("ERROR").count(), 2, "{output}");
     for field in ["method=POST", "route=/invites/:code", "route=/body", "elapsed_ms=", "deadline exceeded"] {
         assert!(output.contains(field), "{output}");

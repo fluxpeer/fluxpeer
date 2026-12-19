@@ -32,7 +32,7 @@ use crate::proto::{Error as ProtoError, Frame, PublicKey};
 use crate::ratelimit::TokenBucket;
 
 /// Relay wire-protocol version advertised in `ServerInfo`.
-pub const RELAY_PROTOCOL_VERSION: u32 = 2;
+pub const RELAY_PROTOCOL_VERSION: u32 = fp_protocol::RELAY_PROTOCOL_VERSION;
 
 /// Server tuning.
 #[derive(Debug, Clone)]

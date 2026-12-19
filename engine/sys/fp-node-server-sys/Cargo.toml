@@ -2,6 +2,7 @@
 name = "fp-node-server-sys"
 version = "2.2.5"
 edition = "2024"
+license.workspace = true
 # RETIRED (2026-06-25): the dispatcher "gateway server" (formerly `examples/mobilegw`)
 # is superseded by mobile-as-node — the phone now runs the full node engine
 # (fp-node-mobile-sys: magicsock+disco) and peers with a real `fluxpeer node`, not a

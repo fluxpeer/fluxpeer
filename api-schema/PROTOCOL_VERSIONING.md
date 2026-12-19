@@ -1,8 +1,8 @@
 # fluxpeer protocol & API versioning
 
-Source of truth for cross-component compatibility. The data-plane constants live
-in `engine/core/fp-node-core/src/protocol.rs`; the control-plane API version and
-config epoch are owned by `control-server`.
+Source of truth for cross-component compatibility. Shared protocol constants live
+in `engine/core/fp-protocol/src/lib.rs` (compile-time verified by `fp-node-core`,
+`relay-server`, and `control-server`); `config_epoch` is owned by `control-server`.
 
 ## Versioned surfaces
 
@@ -10,7 +10,7 @@ config epoch are owned by `control-server`.
 |---|---|---|---|
 | `client_protocol_version` | engine (client) | data-plane handshake frame (`Handshake.protocol_version`) | 1 |
 | `server_protocol_version` | engine (server) | server build / capabilities | 1 |
-| `relay_protocol_version` | relay-server | relay handshake | 1 |
+| `relay_protocol_version` | relay-server | relay handshake (`ServerInfo`, Noise-authenticated v2) | 2 |
 | `server_api_version` | control-server | HTTP `/api/v1`, response meta | v1 |
 | `config_epoch` | control-server | every config push (WS/HTTPS) | u64, monotonic |
 

@@ -108,6 +108,15 @@ paths:
         "200":
           description: relays
           content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/RelayNode" } } } }
+  /networks/{id}/stats:
+    get:
+      summary: Per-device traffic rollup for a network (administrator only)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200":
+          description: per-device traffic totals
+          content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/NetworkDeviceStats" } } } }
+        "401": { description: administrator authentication required }
   /networks/{id}/resolve/{name}:
     get:
       summary: MagicDNS — resolve an active device name to its overlay addresses
@@ -221,6 +230,48 @@ paths:
         "401": { description: missing or invalid bearer }
         "403": { description: token belongs to another device }
         "404": { description: device not found or revoked }
+  /devices/{id}/gateway:
+    get:
+      summary: Resolve gateway connection parameters for a device
+      description: Selects an active exit peer with a reachable endpoint (falling back to any peer with a reachable endpoint). Requires this device's own bearer on SQL routes.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200":
+          description: gateway connect parameters
+          content: { application/json: { schema: { $ref: "#/components/schemas/GatewayConfig" } } }
+        "401": { description: missing or invalid bearer }
+        "403": { description: token belongs to another device }
+        "404": { description: device not found or no peer advertises a reachable endpoint }
+  /devices/{id}/stats:
+    post:
+      summary: Report cumulative device traffic and per-peer statistics
+      description: Requires this device's own bearer token.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [rx_bytes, tx_bytes]
+              properties:
+                rx_bytes: { type: integer }
+                tx_bytes: { type: integer }
+                peers: { type: array, items: { type: object } }
+      responses:
+        "204": { description: recorded }
+        "401": { description: missing or invalid bearer }
+        "403": { description: token belongs to another device }
+    get:
+      summary: Read a device's latest reported traffic statistics
+      description: Accepts the master bearer, a live administrator session, or this device's own token.
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200":
+          description: latest device traffic stats (zeros if never reported)
+          content: { application/json: { schema: { $ref: "#/components/schemas/DeviceStats" } } }
+        "401": { description: missing or invalid bearer }
+        "403": { description: token belongs to another device }
   /devices/{id}/watch:
     get:
       summary: WebSocket — push DeviceConfig on connect and on every epoch change
@@ -314,43 +365,45 @@ paths:
         "404": { description: route not found }
   /relays:
     post:
-      summary: Register a relay node (omit network_id for shared/official)
+      summary: Register a relay node (omit network_id for shared/official; administrator only)
       requestBody:
         required: true
         content:
           application/json:
-            schema:
-              type: object
-              required: [region, url]
-              properties:
-                region: { type: string }
-                url: { type: string, description: "Relay host:port; IP literals and DNS names are supported" }
-                network_id: { type: string, nullable: true }
-                anytls: { type: boolean, default: false }
-                stun_url: { type: string, nullable: true, description: "UDP STUN host:port; defaults to url" }
-                node_id:
-                  type: string
-                  nullable: true
-                  minLength: 1
-                  maxLength: 128
-                  pattern: '^[!-~]{1,128}$'
-                  description: "Actual relay transport identity, matching FLUXPEER_RELAY_NODE_ID. Omitted/null preserves legacy client fallback."
+            schema: { $ref: "#/components/schemas/RegisterRelayRequest" }
       responses:
-        "400": { description: invalid transport identity (requires 1-128 visible ASCII characters) }
+        "400": { description: invalid transport identity or X25519 public_key }
+        "401": { description: administrator authentication required }
         "201":
           description: created
           content: { application/json: { schema: { $ref: "#/components/schemas/RelayNode" } } }
+  /relays/{id}:
+    put:
+      summary: Update an existing relay node registration (administrator only)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/RegisterRelayRequest" }
+      responses:
+        "200":
+          description: updated
+          content: { application/json: { schema: { $ref: "#/components/schemas/RelayNode" } } }
+        "400": { description: invalid transport identity or X25519 public_key }
+        "401": { description: administrator authentication required }
+        "404": { description: relay not found }
 components:
   schemas:
     VersionInfo:
       type: object
       properties:
-        server_api_version: { type: string }
-        client_protocol_version: { type: integer }
-        server_protocol_version: { type: integer }
-        relay_protocol_version: { type: integer }
-        min_supported_client_protocol_version: { type: integer }
-        min_supported_server_protocol_version: { type: integer }
+        server_api_version: { type: string, example: "v1" }
+        client_protocol_version: { type: integer, example: 1 }
+        server_protocol_version: { type: integer, example: 1 }
+        relay_protocol_version: { type: integer, example: 2, description: "Current relay wire-protocol version (2 = Noise-authenticated relay handshake)" }
+        min_supported_client_protocol_version: { type: integer, example: 1 }
+        min_supported_server_protocol_version: { type: integer, example: 1 }
     Network:
       type: object
       properties:
@@ -385,6 +438,26 @@ components:
         device_id: { type: string }
         prefix: { type: string }
         approved: { type: boolean }
+    RegisterRelayRequest:
+      type: object
+      required: [region, url]
+      properties:
+        region: { type: string }
+        url: { type: string, description: "Relay host:port; IP literals and DNS names are supported" }
+        network_id: { type: string, nullable: true }
+        anytls: { type: boolean, default: false }
+        stun_url: { type: string, nullable: true, description: "UDP STUN host:port; defaults to url" }
+        node_id:
+          type: string
+          nullable: true
+          minLength: 1
+          maxLength: 128
+          pattern: '^[!-~]{1,128}$'
+          description: "Actual relay transport identity, matching FLUXPEER_RELAY_NODE_ID. Omitted/null preserves legacy client fallback."
+        public_key:
+          type: string
+          nullable: true
+          description: "Pinned relay X25519 public key (32 bytes in hex or padded WireGuard base64); required for relay protocol v2."
     RelayNode:
       type: object
       properties:
@@ -401,6 +474,10 @@ components:
           maxLength: 128
           pattern: '^[!-~]{1,128}$'
           description: "Relay-reported transport identity, distinct from id; null on legacy registrations"
+        public_key:
+          type: string
+          nullable: true
+          description: "Pinned relay X25519 public key (canonical lowercase hex); absent on legacy rows that cannot serve relay protocol v2"
     PeerConfig:
       type: object
       properties:
@@ -413,11 +490,42 @@ components:
     DeviceConfig:
       type: object
       properties:
+        overlay_cidrs: { type: array, items: { type: string }, description: Stable overlay IPv4/IPv6 pool CIDRs }
         network_id: { type: string }
         config_epoch: { type: integer }
         address_v4: { type: string, nullable: true }
         address_v6: { type: string, nullable: true }
         peers: { type: array, items: { $ref: "#/components/schemas/PeerConfig" } }
+        relays: { type: array, items: { $ref: "#/components/schemas/RelayNode" } }
+        mtu: { type: integer, nullable: true, description: Admin-configured TUN MTU override }
+        dns: { type: array, items: { type: string }, description: Admin-configured DNS servers }
         self_exit:
           type: boolean
           description: this device itself has an approved default route (is an exit)
+    GatewayConfig:
+      type: object
+      properties:
+        node_pubkey: { type: string, description: Gateway peer Curve25519 public key }
+        node_addr: { type: string, description: Gateway endpoint IP address }
+        node_port: { type: integer, description: Gateway endpoint UDP port }
+        transport_protocol: { type: string, example: "udp" }
+        iface_ipv4: { type: string, nullable: true }
+        iface_ipv6: { type: string, nullable: true }
+        mtu: { type: integer, nullable: true }
+        dns: { type: array, items: { type: string } }
+        allowed_routes: { type: array, items: { type: string } }
+        config_epoch: { type: integer }
+    DeviceStats:
+      type: object
+      properties:
+        rx_bytes: { type: integer }
+        tx_bytes: { type: integer }
+        updated_at: { type: integer, description: unix seconds }
+        peers: { type: array, items: { type: object } }
+    NetworkDeviceStats:
+      type: object
+      properties:
+        device_id: { type: string }
+        rx_bytes: { type: integer }
+        tx_bytes: { type: integer }
+        updated_at: { type: integer, description: unix seconds }

@@ -27,15 +27,24 @@ use sql_store::{SqlStore, SqlStoreError};
 use state::{Store, StoreError};
 
 /// Control-plane HTTP API version (see `api-schema/PROTOCOL_VERSIONING.md`).
-pub const SERVER_API_VERSION: &str = "v1";
+pub const SERVER_API_VERSION: &str = fp_protocol::SERVER_API_VERSION;
 
 // Data-plane protocol numbers advertised for compatibility checks. These MUST
-// match `fp-node-core::protocol` and `api-schema/PROTOCOL_VERSIONING.md`.
+// match `fp-protocol`, `fp-node-core::protocol`, `relay-server`, and
+// `api-schema/PROTOCOL_VERSIONING.md`.
 const CLIENT_PROTOCOL_VERSION: u32 = 1;
 const SERVER_PROTOCOL_VERSION: u32 = 1;
-const RELAY_PROTOCOL_VERSION: u32 = 1;
+const RELAY_PROTOCOL_VERSION: u32 = 2;
 const MIN_SUPPORTED_CLIENT_PROTOCOL_VERSION: u32 = 1;
 const MIN_SUPPORTED_SERVER_PROTOCOL_VERSION: u32 = 1;
+
+const _: () = {
+    assert!(CLIENT_PROTOCOL_VERSION == fp_protocol::CLIENT_PROTOCOL_VERSION);
+    assert!(SERVER_PROTOCOL_VERSION == fp_protocol::SERVER_PROTOCOL_VERSION);
+    assert!(RELAY_PROTOCOL_VERSION == fp_protocol::RELAY_PROTOCOL_VERSION);
+    assert!(MIN_SUPPORTED_CLIENT_PROTOCOL_VERSION == fp_protocol::MIN_SUPPORTED_CLIENT_PROTOCOL_VERSION);
+    assert!(MIN_SUPPORTED_SERVER_PROTOCOL_VERSION == fp_protocol::MIN_SUPPORTED_SERVER_PROTOCOL_VERSION);
+};
 
 #[derive(Serialize)]
 struct Health {
@@ -1091,7 +1100,81 @@ mod test {
         let v = body_json(resp).await;
         assert_eq!(v["server_api_version"], "v1");
         assert_eq!(v["client_protocol_version"], 1);
+        assert_eq!(v["server_protocol_version"], 1);
+        assert_eq!(v["relay_protocol_version"], 2);
         assert_eq!(v["min_supported_client_protocol_version"], 1);
+        assert_eq!(v["min_supported_server_protocol_version"], 1);
+    }
+
+    #[tokio::test]
+    async fn openapi_schema_covers_version_relay_config_gateway_and_stats_responses() {
+        let schema = include_str!("../../api-schema/openapi.yaml");
+        for path in [
+            "  /version:",
+            "  /relays:",
+            "  /relays/{id}:",
+            "  /devices/{id}/config:",
+            "  /devices/{id}/gateway:",
+            "  /devices/{id}/stats:",
+            "  /networks/{id}/stats:",
+        ] {
+            assert!(schema.contains(path), "openapi.yaml missing path {path}");
+        }
+
+        // Verify live JSON keys from /version, /relays, /devices/{id}/config, /devices/{id}/gateway
+        // are all documented in openapi.yaml.
+        let store = Arc::new(Store::new());
+        let app = router(store);
+
+        let version_json = body_json(app.clone().oneshot(get("/api/v1/version")).await.unwrap()).await;
+        for key in version_json.as_object().unwrap().keys() {
+            assert!(schema.contains(&format!("        {key}:")), "VersionInfo missing key {key}");
+        }
+
+        let code = net_with_invite(&app).await;
+        let relay_pub = "52f227c8e6bd35d1c7d22d31322938e0994656daf9289375834d395639e3af5a";
+        let relay_resp = app
+            .clone()
+            .oneshot(post(
+                "/api/v1/relays",
+                serde_json::json!({
+                    "region": "eu",
+                    "url": "198.51.100.10:443",
+                    "anytls": true,
+                    "node_id": "relay-eu-1",
+                    "public_key": relay_pub,
+                }),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(relay_resp.status(), StatusCode::CREATED);
+        let relay_json = body_json(relay_resp).await;
+        assert_eq!(relay_json["public_key"], relay_pub);
+        for key in relay_json.as_object().unwrap().keys() {
+            assert!(schema.contains(&format!("        {key}:")), "RelayNode missing key {key}");
+        }
+
+        let gw_id = enroll(&app, &code, "gw", relay_pub).await;
+        let me_id = enroll(&app, &code, "phone", "62a2633db2e8b40d6f7156231298c261c1aa023f4efc4095602315f166597ea2").await;
+        let ep_resp = app
+            .clone()
+            .oneshot(post(
+                &format!("/api/v1/devices/{gw_id}/endpoints"),
+                serde_json::json!({"endpoints": ["203.0.113.7:41820"]}),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ep_resp.status(), StatusCode::NO_CONTENT);
+
+        let cfg_json = body_json(app.clone().oneshot(get(&format!("/api/v1/devices/{me_id}/config"))).await.unwrap()).await;
+        for key in cfg_json.as_object().unwrap().keys() {
+            assert!(schema.contains(&format!("        {key}:")), "DeviceConfig missing key {key}");
+        }
+
+        let gw_json = body_json(app.clone().oneshot(get(&format!("/api/v1/devices/{me_id}/gateway"))).await.unwrap()).await;
+        for key in gw_json.as_object().unwrap().keys() {
+            assert!(schema.contains(&format!("        {key}:")), "GatewayConfig missing key {key}");
+        }
     }
 
     #[tokio::test]
@@ -1272,6 +1355,108 @@ fn storage_kind(url: &str) -> &'static str {
         "SQLite (embedded, self-host default)"
     } else {
         "SQL (custom DATABASE_URL)"
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_log {
+    use parking_lot::Mutex as SyncMutex;
+    use std::io::{self, Write};
+    use std::sync::{LazyLock, Once};
+    use std::thread::ThreadId;
+    use tokio::sync::{Mutex, MutexGuard};
+    use tracing::Metadata;
+    use tracing_subscriber::fmt::MakeWriter;
+
+    struct ActiveCapture {
+        thread_id: ThreadId,
+        max_level: tracing::Level,
+        buf: Vec<u8>,
+    }
+
+    static LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+    static ACTIVE: LazyLock<SyncMutex<Option<ActiveCapture>>> = LazyLock::new(|| SyncMutex::new(None));
+    static INIT: Once = Once::new();
+
+    struct ThreadScopedWriter;
+
+    struct ThreadSink {
+        record: bool,
+    }
+
+    impl Write for ThreadSink {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.record
+                && let Some(active) = ACTIVE.lock().as_mut()
+            {
+                active.buf.extend_from_slice(buf);
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for ThreadScopedWriter {
+        type Writer = ThreadSink;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            ThreadSink { record: false }
+        }
+
+        fn make_writer_for(&'a self, meta: &Metadata<'_>) -> Self::Writer {
+            let tid = std::thread::current().id();
+            let record = ACTIVE
+                .lock()
+                .as_ref()
+                .is_some_and(|active| active.thread_id == tid && *meta.level() <= active.max_level);
+            ThreadSink { record }
+        }
+    }
+
+    fn ensure_installed() {
+        INIT.call_once(|| {
+            let subscriber = tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(ThreadScopedWriter)
+                .finish();
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+    }
+
+    pub(crate) struct Capture {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl Capture {
+        pub(crate) async fn start(max_level: tracing::Level) -> Self {
+            ensure_installed();
+            let lock = LOCK.lock().await;
+            *ACTIVE.lock() = Some(ActiveCapture {
+                thread_id: std::thread::current().id(),
+                max_level,
+                buf: Vec::new(),
+            });
+            Self { _lock: lock }
+        }
+
+        pub(crate) fn output(&mut self) -> String {
+            ACTIVE
+                .lock()
+                .as_ref()
+                .map(|c| String::from_utf8_lossy(&c.buf).into_owned())
+                .unwrap_or_default()
+        }
+    }
+
+    impl Drop for Capture {
+        fn drop(&mut self) {
+            *ACTIVE.lock() = None;
+        }
     }
 }
 

@@ -2,6 +2,7 @@
 name = "fp-node-mobile-sys"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 # Mobile FFI for the FULL `fluxpeer-node` engine: a phone runs the SAME data plane
 # as desktop/server (disco / relay / multi-peer / exit-as-a-peer), adopting the

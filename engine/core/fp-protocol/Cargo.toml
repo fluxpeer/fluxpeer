@@ -1,0 +1,6 @@
+[package]
+name = "fp-protocol"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+description = "Shared wire and coordination protocol version constants for fluxpeer"

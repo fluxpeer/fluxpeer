@@ -1,11 +1,22 @@
+[graph]
+all-features = false
+no-default-features = false
+
 [advisories]
-vulnerability = "deny"
-unmaintained = "warn"
+version = 2
 yanked = "deny"
-notice = "warn"
+# Temporary, audited exceptions for advisories deferred out of Batch 1 (A04/A05/dev-only/owned-fd).
+# Each entry documents crate path, applicability, owner, and review date.
+ignore = [
+    { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 via x25519-dalek 2.0.1: cross-major upgrade deferred to A04 independent assessment (owner: core, review: 2027-01-15)" },
+    { id = "RUSTSEC-2026-0459", reason = "libsqlite3-sys 0.30.1 via sqlx-sqlite 0.8.6: cross-major upgrade deferred to A05 independent assessment (owner: core, review: 2027-01-15)" },
+    { id = "RUSTSEC-2026-0204", reason = "crossbeam-epoch 0.9.18 dev-only via criterion benchmark dependency in fp-crypto-noise; not linked into production binaries (owner: core, review: 2027-01-15)" },
+    { id = "RUSTSEC-2026-0386", reason = "tokio 1.52.3 AsyncFd::new unsoundness on raw fds: workspace only passes owned fp-tun Device/Queue structs; migration to AsyncFd::register scheduled post-Batch 1 (owner: core, review: 2027-01-15)" },
+]
 
 [licenses]
-unlicensed = "deny"
+version = 2
+private = { ignore = true }
 allow = [
     "MIT",
     "MIT-0",
@@ -23,21 +34,18 @@ allow = [
     "MPL-2.0",
     "CC0-1.0",
     "BSL-1.0",
+    "CDLA-Permissive-2.0",
 ]
 confidence-threshold = 0.8
-exceptions = []
+exceptions = [
+    { allow = ["WTFPL"], crate = "packet" },
+    { allow = ["WTFPL"], crate = "hwaddr" },
+]
 
 [bans]
 multiple-versions = "warn"
 wildcards = "warn"
 highlight = "all"
-
-# NOTE: openssl is currently used by the API for native-tls/ssh2.
-# A future migration to rustls would let us deny openssl entirely:
-# deny = [
-#     { name = "openssl", wrappers = [] },
-#     { name = "openssl-sys", wrappers = [] },
-# ]
 
 [sources]
 unknown-registry = "deny"

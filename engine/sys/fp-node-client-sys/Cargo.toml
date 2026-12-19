@@ -2,6 +2,7 @@
 name = "fp-node-client-sys"
 version = "2.2.5"
 edition = "2024"
+license.workspace = true
 
 [features]
 default = ["enroll"]

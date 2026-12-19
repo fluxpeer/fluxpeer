@@ -2,6 +2,7 @@
 name = "fp-transport-anytls"
 version = "0.1.0"
 edition = "2024"
+license.workspace = true
 
 [dependencies]
 parking_lot = "0.12"
@@ -18,7 +19,6 @@ async-trait = { workspace = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "logging", "std", "tls12"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "logging", "tls12"] }
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
-rustls-pemfile = "2"
 webpki-roots = "0.26"
 
 # multiplexing

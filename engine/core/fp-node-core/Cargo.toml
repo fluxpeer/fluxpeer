@@ -2,6 +2,7 @@
 name = "fp-node-core"
 version = "2.2.5"
 edition = "2024"
+license.workspace = true
 
 [features]
 debug_log = ["tokio/tracing"]
@@ -9,6 +10,7 @@ debug_log = ["tokio/tracing"]
 [dependencies]
 fp-tun = { workspace = true, features = ["async"] }
 fp-crypto = { workspace = true }
+fp-protocol = { workspace = true }
 fp-transport = { workspace = true }
 
 tracing = { workspace = true }

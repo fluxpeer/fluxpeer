@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 use super::*;
 use axum::{Router, body::Body, http::{Request, StatusCode}, response::Response};
-use std::{sync::Arc, time::{Duration, Instant}, io::{Read, Seek}};
+use std::{sync::Arc, time::{Duration, Instant}};
 use tower::ServiceExt;
 
 struct Fixture {
@@ -79,10 +79,7 @@ async fn exhausted_busy_transactions_return_503_retry_after_warn_and_preserve_st
     let epoch = f.store.device_config(&f.device.id).await.unwrap().config_epoch;
     f.short_busy_timeout().await;
     let held = f.hold_writer().await;
-    let capture = tempfile::tempfile().unwrap(); let mut reader = capture.try_clone().unwrap();
-    let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
-        .with_max_level(tracing::Level::WARN).with_writer(move || capture.try_clone().unwrap()).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut log = crate::test_log::Capture::start(tracing::Level::WARN).await;
     let app = crate::sql_router(f.store.clone());
     let (stats, endpoints, invite) = tokio::join!(
         f.request(&app, "stats", Some(r#"{"rx_bytes":99,"tx_bytes":100,"peers":[]}"#)),
@@ -94,7 +91,8 @@ async fn exhausted_busy_transactions_return_503_retry_after_warn_and_preserve_st
         assert_eq!(response.headers().get("retry-after").unwrap(), "1");
     }
     assert!(matches!(invite, Err(SqlStoreError::Db(ref error)) if crate::contention::sqlite_busy(error)));
-    reader.rewind().unwrap(); let mut output = String::new(); reader.read_to_string(&mut output).unwrap();
+    let output = log.output();
+    drop(log);
     assert_eq!(output.matches("exhausted retries").count(), 3, "{output}");
     assert_eq!(output.matches("retrying transaction").count(), 6, "exactly three attempts per operation: {output}");
     assert!(!output.contains("ERROR"), "expected contention is WARN: {output}");

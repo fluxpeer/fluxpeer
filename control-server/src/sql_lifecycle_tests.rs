@@ -185,17 +185,12 @@ async fn http_500_logs_database_root_cause_without_changing_response_body() {
     use axum::{body::Body, http::{Request, StatusCode}};
     use http_body_util::BodyExt;
     use tower::ServiceExt;
-    use std::io::{Read, Seek};
     let store = std::sync::Arc::new(SqlStore::connect("sqlite::memory:").await.unwrap());
     let net = store.create_network("error-log").await.unwrap();
     let invite = store.create_invite(&net.id, None, None).await.unwrap();
     let (device, token) = store.enroll(&invite.code, "fixture", &hex::encode([54;32]), 0).await.unwrap();
     let app = crate::sql_router(store.clone());
-    let capture = tempfile::tempfile().unwrap();
-    let mut reader = capture.try_clone().unwrap();
-    let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
-        .with_max_level(tracing::Level::ERROR).with_writer(move || capture.try_clone().unwrap()).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut log = crate::test_log::Capture::start(tracing::Level::ERROR).await;
     // The first failure passes sql_status; the second fails in device auth.
     for table in ["route", "device"] {
         sqlx::query(&format!("DROP TABLE {table}")).execute(&store.pool).await.unwrap();
@@ -204,8 +199,8 @@ async fn http_500_logs_database_root_cause_without_changing_response_body() {
         assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
         assert!(response.into_body().collect().await.unwrap().to_bytes().is_empty());
     }
-    reader.rewind().unwrap();
-    let mut output = String::new(); reader.read_to_string(&mut output).unwrap();
+    let output = log.output();
+    drop(log);
     assert_eq!(output.matches("ERROR").count(), 2, "{output}");
     assert!(output.contains("no such table: route"), "{output}");
     assert!(output.contains("no such table: device"), "{output}");
@@ -216,23 +211,18 @@ async fn http_500_logs_database_root_cause_without_changing_response_body() {
 async fn pool_acquire_timeout_is_visible_and_recovers_after_release() {
     use axum::{body::Body, http::{Request, StatusCode}};
     use tower::ServiceExt;
-    use std::io::{Read, Seek};
     let store = std::sync::Arc::new(SqlStore::connect("sqlite::memory:").await.unwrap());
     let app = crate::sql_router(store.clone());
     let held = store.pool.acquire().await.unwrap();
-    let capture = tempfile::tempfile().unwrap();
-    let mut reader = capture.try_clone().unwrap();
-    let subscriber = tracing_subscriber::fmt().without_time().with_ansi(false)
-        .with_max_level(tracing::Level::ERROR).with_writer(move || capture.try_clone().unwrap()).finish();
-    let _guard = tracing::subscriber::set_default(subscriber);
+    let mut log = crate::test_log::Capture::start(tracing::Level::ERROR).await;
     let started = std::time::Instant::now();
     let response = tokio::time::timeout(std::time::Duration::from_secs(7), app.clone().oneshot(Request::builder()
         .uri("/api/v1/devices/missing/config").header("authorization", "Bearer private-fixture")
         .body(Body::empty()).unwrap())).await.unwrap().unwrap();
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert!(started.elapsed() >= std::time::Duration::from_secs(5));
-    reader.rewind().unwrap();
-    let mut output = String::new(); reader.read_to_string(&mut output).unwrap();
+    let output = log.output();
+    drop(log);
     assert_eq!(output.matches("ERROR").count(), 1, "{output}");
     assert!(output.contains("pool acquire timed out"), "{output}");
     assert!(!output.contains("private-fixture"));
