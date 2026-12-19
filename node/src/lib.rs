@@ -33,6 +33,7 @@ use tokio::sync::mpsc;
 #[cfg(any(windows, test))]
 mod member_stop;
 mod apply;
+pub mod security;
 mod bypass;
 mod carriers;
 pub mod member_routes;
@@ -239,6 +240,7 @@ struct Reconciler {
     pending: Option<control::Snapshot>,
     self_exit: bool,
     host: Arc<HostEffects>,
+    security_coord: security::PolicyCoordinator,
 }
 
 /// All synchronous host work is entered on the blocking pool. Per-effect state
@@ -865,7 +867,9 @@ impl Reconciler {
         match control::poll_peers_if_changed(&self.client, &self.device_id, applied_epoch).await {
             Ok(Some(snap)) => {
                 if let (Some(cache), Some(dns)) = (&self.host.carrier_cache, &self.host.carrier_dns) { cache.connected(dns.addresses.read().clone()); }
-                control_result = self.refresh_directory(&snap.platform).await;
+                let dir_res = self.refresh_directory(&snap.platform).await;
+                let sec_res = self.apply_security_from_snapshot(&snap.platform).await;
+                control_result = apply::all([dir_res, sec_res]);
                 self.pending = Some(snap);
             }
             Ok(None) => {},
@@ -928,6 +932,59 @@ impl Reconciler {
         self.relay_available = !targets.is_empty();
         directory.pending = (targets != *directory.targets.borrow()).then_some(targets);
         Ok(())
+    }
+
+    async fn apply_security_from_snapshot(&mut self, snapshot: &serde_json::Value) -> ApplyResult {
+        let incoming: Option<fp_protocol::security::NetworkSecurityPolicy> =
+            match snapshot.get("security") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(raw) => Some(serde_json::from_value(raw.clone()).map_err(|e| {
+                    ApplyError::new(&["security", "policy"], format!("invalid security policy: {e}"))
+                })?),
+            };
+        match self.security_coord.stage_control_policy(incoming.as_ref()) {
+            security::PolicyStageOutcome::Unchanged
+            | security::PolicyStageOutcome::IgnoredRollback { .. } => Ok(()),
+            security::PolicyStageOutcome::Rejected { reason, detail } => {
+                tracing::warn!(?reason, %detail, "rejected control-plane security policy");
+                Err(ApplyError::new(&["security", "policy"], detail))
+            }
+            security::PolicyStageOutcome::Staged(effective) => {
+                let target_rev = effective.policy_revision.parse::<u64>().unwrap_or(0);
+                let barrier = security::ApplyBarrier::new(target_rev, self.wtxs.len());
+                let seq = self.security_coord.next_sequence();
+                let boot_id = self.security_coord.boot_id().to_string();
+                let mut receivers = Vec::with_capacity(self.wtxs.len());
+                for (wid, tx) in self.wtxs.iter().enumerate() {
+                    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+                    tx.send(worker::WorkerMsg::ApplySecurity {
+                        policy: Arc::clone(&effective),
+                        device_id: self.device_id.clone(),
+                        boot_id: boot_id.clone(),
+                        sequence: seq,
+                        path_generation: self.desired_epoch,
+                        relay_link: None,
+                        control_link: fp_protocol::security::ControlLinkSecurityStatus::default(),
+                        ack: Some(ack_tx),
+                    })
+                    .await
+                    .map_err(|_| ApplyError::new(&["security", "worker"], "worker channel closed"))?;
+                    receivers.push((wid, ack_rx));
+                }
+                for (wid, ack_rx) in receivers {
+                    if ack_rx.await.is_ok() {
+                        barrier.record_ack(wid);
+                    }
+                }
+                if !self.security_coord.mark_applied(&barrier) {
+                    return Err(ApplyError::new(
+                        &["security", "barrier"],
+                        format!("partial worker security application ({}/{})", barrier.acked_count(), self.wtxs.len()),
+                    ));
+                }
+                Ok(())
+            }
+        }
     }
 
     async fn reconcile_effects(&mut self) -> ApplyResult {
@@ -1864,6 +1921,10 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
             desired: desired_peers,
             pending: None,
             self_exit: r.self_exit,
+            security_coord: security::PolicyCoordinator::new(
+                format!("boot-{}", status::now_unix()),
+                fp_protocol::security::LocalSecurityFloor::default(),
+            ),
         }
         .run(),
     );
@@ -2315,6 +2376,7 @@ mod exit_contract_tests {
             known: KnownPeers::from([(old.pubkey, (0, old.candidates.clone(), old.allowed_ips.clone()))]),
             desired_epoch: 1, apply_status: Arc::default(), host: Arc::new(host), use_exit: None, relay_available: false, directory: None, roam: None,
             desired: vec![old], pending: Some(control::Snapshot { platform: serde_json::Value::Null, epoch: 2, peers: vec![new], self_exit: false }), self_exit: false,
+            security_coord: security::PolicyCoordinator::new("test-boot", fp_protocol::security::LocalSecurityFloor::default()),
         }
     }
 
@@ -2499,6 +2561,7 @@ mod exit_contract_tests {
             known: KnownPeers::from([(old.pubkey, (0, old.candidates.clone(), old.allowed_ips.clone()))]),
             desired_epoch: 1, apply_status: Arc::default(), host: Arc::new(test_host()), use_exit: None, relay_available: false, directory: None, roam: None,
             desired: vec![old.clone()], pending: Some(control::Snapshot { platform: serde_json::Value::Null, epoch: 2, peers: vec![new.clone()], self_exit: false }), self_exit: false,
+            security_coord: security::PolicyCoordinator::new("test-boot", fp_protocol::security::LocalSecurityFloor::default()),
         };
         r.apply_status.lock().complete(1, Ok(()));
         let result = r.apply_pending().await;

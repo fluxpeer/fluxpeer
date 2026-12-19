@@ -15,6 +15,7 @@ arc-swap = { workspace = true }
 fp-tun = { path = "../engine/net/fp-tun", features = ["async"] }
 fp-crypto = { path = "../engine/crypto/fp-crypto" }
 fp-crypto-noise = { path = "../engine/crypto/fp-crypto-noise" }
+fp-protocol = { workspace = true }
 fp-disco = { path = "../engine/net/fp-disco" }
 fp-path = { path = "../engine/net/fp-path" }
 fp-transport-anytls = { path = "../engine/transport/fp-transport-anytls" }

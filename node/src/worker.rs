@@ -138,6 +138,19 @@ pub(crate) enum WorkerMsg {
     /// Invalidate stale private/LAN direct endpoints, drop half-open TCP-direct
     /// channels, immediately fail affected peers over to relay, and re-probe.
     LocalRoam,
+    /// Apply an updated security policy barrier across all peers owned by this worker.
+    /// Tightening blocks unqualified peers immediately and publishes a single-instant
+    /// immutable snapshot before acknowledging on `ack`.
+    ApplySecurity {
+        policy: Arc<fp_protocol::security::EffectiveSecurityPolicy>,
+        device_id: String,
+        boot_id: String,
+        sequence: u64,
+        path_generation: u64,
+        relay_link: Option<fp_protocol::security::RelayLinkSecurityStatus>,
+        control_link: fp_protocol::security::ControlLinkSecurityStatus,
+        ack: Option<tokio::sync::oneshot::Sender<String>>,
+    },
 }
 
 /// Immutable, pre-parsed routing snapshot. Construction and conflict reporting
@@ -397,6 +410,28 @@ impl WorkerState {
             WorkerMsg::LocalRoam => {
                 gso.flush(&self.udp).await;
                 self.on_local_roam().await;
+            }
+            WorkerMsg::ApplySecurity {
+                policy,
+                device_id,
+                boot_id,
+                sequence,
+                path_generation,
+                relay_link,
+                control_link,
+                ack,
+            } => {
+                gso.flush(&self.udp).await;
+                self.on_apply_security(
+                    &policy,
+                    &device_id,
+                    &boot_id,
+                    sequence,
+                    path_generation,
+                    relay_link,
+                    control_link,
+                    ack,
+                );
             }
             // Arms that may themselves send (handshake resp / keepalive) flush the
             // pending egress batch first so wire order stays sane.
@@ -686,6 +721,9 @@ impl WorkerState {
         )
         .await
         {
+            if peer.stat.security_blocked.load(Ordering::Acquire) {
+                return;
+            }
             if !self.allowed.load().accepts_source(&peer.pubkey, &pkt) {
                 peer.stat.rx_source_drops.fetch_add(1, Ordering::Relaxed);
                 return;
@@ -989,10 +1027,59 @@ impl WorkerState {
         );
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn on_apply_security(
+        &mut self,
+        policy: &fp_protocol::security::EffectiveSecurityPolicy,
+        device_id: &str,
+        boot_id: &str,
+        sequence: u64,
+        path_generation: u64,
+        relay_link: Option<fp_protocol::security::RelayLinkSecurityStatus>,
+        control_link: fp_protocol::security::ControlLinkSecurityStatus,
+        ack: Option<tokio::sync::oneshot::Sender<String>>,
+    ) {
+        let now_unix = crate::status::now_unix() as i64;
+        for peer in &self.peers {
+            let peer_hex = hex::encode(peer.pubkey);
+            let decision = crate::security::evaluate_peer_policy(
+                policy,
+                device_id,
+                &peer_hex,
+                peer.handshaked,
+                false, // No approved peer-to-peer PQ carrier in G1 (ADR-03).
+                now_unix,
+            );
+            // Tighten blocking barrier BEFORE publishing snapshot or acknowledging.
+            peer.stat
+                .security_blocked
+                .store(decision.block_business_traffic, Ordering::Release);
+            let transport = crate::status::transport_name(peer.stat.transport.load(Ordering::Relaxed));
+            let snap = crate::security::build_peer_snapshot(
+                boot_id,
+                sequence,
+                &policy.policy_revision,
+                path_generation,
+                transport,
+                &decision,
+                relay_link.clone(),
+                control_link.clone(),
+                now_unix,
+            );
+            *peer.stat.security.write() = Some(snap);
+        }
+        if let Some(tx) = ack {
+            let _ = tx.send(policy.policy_revision.clone());
+        }
+    }
+
     async fn on_tun_egress(&mut self, pk: [u8; 32], pkt: &[u8], ebuf: &mut [u8], gso: &mut crate::gso::GsoBatch) {
         let Some(pos) = self.peers.iter().position(|p| p.pubkey == pk) else {
             return;
         };
+        if self.peers[pos].stat.security_blocked.load(Ordering::Acquire) {
+            return;
+        }
         if !self.peers[pos].handshaked {
             // Demand-driven handshake: local egress traffic arrived for a peer with no
             // active session yet (e.g. we are the responder and just restarted while the
@@ -2045,6 +2132,156 @@ mod tests {
         a_sup.abort();
         b_sup2.abort();
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn apply_security_blocks_business_traffic_bidirectional_under_hybrid_required() {
+        use fp_protocol::security::{
+            ConfidentialityMode, ControlLinkSecurityStatus, EffectiveSecurityPolicy,
+            SecurityReason, SecurityState,
+        };
+
+        let a_priv = StaticSecret::from([0x31u8; 32]);
+        let a_pub = PublicKey::from(&a_priv);
+        let b_priv = StaticSecret::from([0x32u8; 32]);
+        let b_pub = PublicKey::from(&b_priv);
+
+        let udp_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = udp_a.local_addr().unwrap();
+        let addr_b = udp_b.local_addr().unwrap();
+
+        let (tun_a_tx, mut tun_a_rx) = mpsc::channel(8);
+        let (tun_b_tx, mut tun_b_rx) = mpsc::channel(8);
+        let status_a = crate::status::registry();
+        let status_b = crate::status::registry();
+
+        let mut peer_on_a = Peer::fresh(
+            *b_pub.as_bytes(),
+            vec![addr_b],
+            false,
+            PeerStat::new(vec!["100.72.16.2/32".into()]),
+            &a_priv,
+        );
+        let peer_on_b = Peer::fresh(
+            *a_pub.as_bytes(),
+            vec![addr_a],
+            false,
+            PeerStat::new(vec!["100.72.16.1/32".into()]),
+            &b_priv,
+        );
+        status_a.write().insert(*b_pub.as_bytes(), peer_on_a.stat.clone());
+        status_b.write().insert(*a_pub.as_bytes(), peer_on_b.stat.clone());
+
+        // Complete a real classical Noise handshake A <-> B over localhost UDP.
+        let mut wire = vec![0u8; 2048];
+        let init = peer_on_a.raw.init_handshake(a_priv.clone(), b_pub).unwrap();
+        let init_idx = le_u32(&init, 4).unwrap();
+        let mut state_a = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer_on_a],
+            index_map: IndexTable::new(HashMap::from([(init_idx, *b_pub.as_bytes())]), Arc::default(), 0),
+            udp: udp_a.clone(),
+            relay_out: None,
+            own_priv: a_priv,
+            own_pub: a_pub,
+            force_relay: false,
+            tun_out: tun_a_tx,
+            status: status_a.clone(),
+            allowed: Arc::new(arc_swap::ArcSwap::from_pointee(
+                RouteTable::default().with_peer(*b_pub.as_bytes(), 0, &["100.72.16.2/32".into()]),
+            )),
+        };
+        let mut state_b = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer_on_b],
+            index_map: IndexTable::new(HashMap::new(), Arc::default(), 0),
+            udp: udp_b.clone(),
+            relay_out: None,
+            own_priv: b_priv,
+            own_pub: b_pub,
+            force_relay: false,
+            tun_out: tun_b_tx,
+            status: status_b.clone(),
+            allowed: Arc::new(arc_swap::ArcSwap::from_pointee(
+                RouteTable::default().with_peer(*a_pub.as_bytes(), 0, &["100.72.16.1/32".into()]),
+            )),
+        };
+        state_b.on_udp_in(addr_a, &init, &mut wire).await;
+        let (resp_len, from) = tokio::time::timeout(Duration::from_secs(1), udp_a.recv_from(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        let resp = wire[..resp_len].to_vec();
+        state_a.on_udp_in(from, &resp, &mut wire).await;
+        assert!(state_a.peers[0].handshaked);
+        // Drain A's handshake-confirm keepalive so B promotes its session.
+        let (ka_len, from_a) = tokio::time::timeout(Duration::from_secs(1), udp_b.recv_from(&mut wire))
+            .await
+            .unwrap()
+            .unwrap();
+        let ka = wire[..ka_len].to_vec();
+        state_b.on_udp_in(from_a, &ka, &mut wire).await;
+        assert!(state_b.peers[0].handshaked);
+
+        // Apply hybrid-required policy to worker A via ApplySecurity barrier.
+        let strict = Arc::new(EffectiveSecurityPolicy {
+            policy_revision: "9".into(),
+            peer_confidentiality: ConfidentialityMode::HybridRequired,
+            ..Default::default()
+        });
+        let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+        let mut gso = crate::gso::GsoBatch::new();
+        let mut dbuf = vec![0u8; 2048];
+        let mut ebuf = vec![0u8; 2048];
+        state_a
+            .handle(
+                WorkerMsg::ApplySecurity {
+                    policy: strict,
+                    device_id: "dev-a".into(),
+                    boot_id: "boot-a-1".into(),
+                    sequence: 1,
+                    path_generation: 1,
+                    relay_link: None,
+                    control_link: ControlLinkSecurityStatus::default(),
+                    ack: Some(ack_tx),
+                },
+                &mut dbuf,
+                &mut ebuf,
+                &mut gso,
+            )
+            .await;
+        assert_eq!(ack_rx.await.unwrap(), "9");
+
+        // Snapshot reports Blocked + PeerChannelUnsupported + revision "9".
+        let snap = state_a.peers[0].stat.security.read().clone().unwrap();
+        assert_eq!(snap.applied_policy_revision, "9");
+        assert_eq!(snap.peer_confidentiality.state, SecurityState::Blocked);
+        assert_eq!(snap.peer_confidentiality.reason, Some(SecurityReason::PeerChannelUnsupported));
+
+        // Negative control 1 (egress): TUN egress on A sends 0 bytes to B.
+        let tx_before = state_a.peers[0].stat.tx_bytes.load(Ordering::Relaxed);
+        let mut pkt = v4_pkt([100, 72, 16, 2]);
+        pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+        pkt[12..16].copy_from_slice(&[100, 72, 16, 1]);
+        state_a.on_tun_egress(*b_pub.as_bytes(), &pkt, &mut ebuf, &mut gso).await;
+        gso.flush(&udp_a).await;
+        assert_eq!(state_a.peers[0].stat.tx_bytes.load(Ordering::Relaxed), tx_before);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), udp_b.recv_from(&mut wire))
+                .await
+                .is_err(),
+            "blocked worker must transmit 0 business packets"
+        );
+
+        // Negative control 2 (ingress): valid classical packet from B -> A delivers 0 packets to TUN.
+        let mut pkt_ba = v4_pkt([100, 72, 16, 1]);
+        pkt_ba[2..4].copy_from_slice(&20u16.to_be_bytes());
+        pkt_ba[12..16].copy_from_slice(&[100, 72, 16, 2]);
+        let enc_ba = state_b.peers[0].raw.on_send(&pkt_ba, &mut ebuf).unwrap().to_vec();
+        state_a.on_udp_in(addr_b, &enc_ba, &mut dbuf).await;
+        assert!(tun_a_rx.try_recv().is_err(), "blocked worker must deliver 0 inbound TUN packets");
+        assert!(tun_b_rx.try_recv().is_err());
     }
 
 }

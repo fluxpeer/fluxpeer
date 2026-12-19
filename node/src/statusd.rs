@@ -232,7 +232,7 @@ fn json_status(
     let peers: Vec<serde_json::Value> = status::snapshot(reg)
         .into_iter()
         .map(|p| {
-            serde_json::json!({
+            let mut obj = serde_json::json!({
                 "public_key": hex::encode(p.pubkey),
                 "endpoint": p.endpoint.map(|e| e.to_string()),
                 "transport": status::transport_name(p.transport),
@@ -242,7 +242,13 @@ fn json_status(
                 "rx_bytes": p.rx_bytes,
                 "rx_source_drops": p.rx_source_drops,
                 "tx_bytes": p.tx_bytes,
-            })
+            });
+            if let Some(sec) = &p.security
+                && let Ok(val) = serde_json::to_value(sec.as_ref())
+            {
+                obj["security"] = val;
+            }
+            obj
         })
         .collect();
     let applied = apply_status.lock();

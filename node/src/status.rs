@@ -9,7 +9,7 @@
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use parking_lot::{Mutex, RwLock};
@@ -52,6 +52,10 @@ pub(crate) struct PeerStat {
     pub(crate) endpoint: Mutex<Option<SocketAddr>>,
     /// Current cryptokey routes, updated by reconciliation and read by status.
     pub(crate) allowed_ips: RwLock<Vec<String>>,
+    /// Fail-closed security enforcement flag (owned/written exclusively by the worker).
+    pub(crate) security_blocked: AtomicBool,
+    /// Single-instant immutable security snapshot published by the owning worker.
+    pub(crate) security: RwLock<Option<Arc<fp_protocol::security::PeerSecuritySnapshot>>>,
 }
 
 impl PeerStat {
@@ -65,6 +69,8 @@ impl PeerStat {
             transport: AtomicU8::new(T_NONE),
             endpoint: Mutex::new(None),
             allowed_ips: RwLock::new(allowed_ips),
+            security_blocked: AtomicBool::new(false),
+            security: RwLock::new(None),
         })
     }
     pub(crate) fn add_rx(&self, n: usize) {
@@ -96,6 +102,7 @@ pub(crate) struct PeerSnapshot {
     pub(crate) rx_bytes: u64,
     pub(crate) tx_bytes: u64,
     pub(crate) rx_source_drops: u64,
+    pub(crate) security: Option<Arc<fp_protocol::security::PeerSecuritySnapshot>>,
 }
 
 /// Snapshot every known peer (point-in-time read of the shared registry).
@@ -112,6 +119,7 @@ pub(crate) fn snapshot(reg: &StatusRegistry) -> Vec<PeerSnapshot> {
             rx_bytes: s.rx_bytes.load(Ordering::Relaxed),
             tx_bytes: s.tx_bytes.load(Ordering::Relaxed),
             rx_source_drops: s.rx_source_drops.load(Ordering::Relaxed),
+            security: s.security.read().clone(),
         })
         .collect()
 }
