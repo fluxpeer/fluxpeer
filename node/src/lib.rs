@@ -1923,7 +1923,7 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
             self_exit: r.self_exit,
             security_coord: security::PolicyCoordinator::new(
                 format!("boot-{}", status::now_unix()),
-                fp_protocol::security::LocalSecurityFloor::default(),
+                cfg.local_security_floor.clone(),
             ),
         }
         .run(),

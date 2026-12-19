@@ -91,6 +91,10 @@ pub(crate) struct Config {
     /// Keep local OUTPUT fail-closed while full-tunnel mode is requested.
     #[serde(default)]
     pub(crate) kill_switch: bool,
+    /// Optional local security floor merged with control-plane network policy
+    /// (stricter per dimension; managed via `set_security_floor`, untouched by ordinary `settings`).
+    #[serde(default)]
+    pub(crate) local_security_floor: fp_protocol::security::LocalSecurityFloor,
     /// Engine-owned carrier DNS shared by protected control clients; never read
     /// from membership JSON or exported as a local setting.
     #[serde(skip)]

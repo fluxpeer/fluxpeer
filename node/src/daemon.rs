@@ -557,7 +557,19 @@ impl Daemon {
 
     async fn dispatch(&self, req: &serde_json::Value) -> serde_json::Value {
         let cmd = req["cmd"].as_str().unwrap_or("");
-        if matches!(cmd, "up" | "down" | "settings" | "config" | "get_config" | "set-config" | "set_config" | "leave" | "logs")
+        if matches!(
+            cmd,
+            "up" | "down"
+                | "settings"
+                | "config"
+                | "get_config"
+                | "set-config"
+                | "set_config"
+                | "get_security_floor"
+                | "set_security_floor"
+                | "leave"
+                | "logs"
+        )
             && let Err(error) = self.validate_operation(req["iface"].as_str().unwrap_or(""), matches!(cmd, "down" | "leave"))
         {
             return invalid_iface(error);
@@ -565,6 +577,8 @@ impl Daemon {
         match cmd {
             // Live status of every running network (for the GUI dashboard).
             "status" => self.annotate_status(crate::show::aggregate_status().await),
+            // Daemon schema, TLS provider, and security feature capabilities.
+            "capabilities" => Self::capabilities(),
             // The networks this device has joined + up/down.
             "networks" => self.networks(),
             // Join a new network from an invite token, then bring it up.
@@ -575,6 +589,9 @@ impl Daemon {
             // Edit this device's own wg settings (mtu/dns/endpoint) — a LOCAL
             // override (no admin needed); restarts that network to apply.
             "settings" => self.settings(req).await,
+            // Read/write isolated local security floor (never overwritten by ordinary settings).
+            "get_security_floor" => self.get_security_floor(req["iface"].as_str().unwrap_or("")),
+            "set_security_floor" => self.set_security_floor(req).await,
             // Manual config editing + file import (like WireGuard's edit/import).
             "config" | "get_config" => self.get_config(req["iface"].as_str().unwrap_or("")),
             "set-config" | "set_config" => {
@@ -605,6 +622,119 @@ impl Daemon {
             ),
             other => serde_json::json!({ "error": format!("unknown cmd: {other}") }),
         }
+    }
+
+    fn capabilities() -> serde_json::Value {
+        let tls = fp_transport_anytls::build_capabilities();
+        serde_json::json!({
+            "schema_version": fp_protocol::security::SECURITY_SCHEMA_VERSION,
+            "daemon_version": env!("CARGO_PKG_VERSION"),
+            "relay_protocol_version": fp_protocol::RELAY_PROTOCOL_VERSION,
+            "tls_providers": tls.providers,
+            "tls_hybrid_groups": tls.hybrid_groups,
+            "tls_hybrid_compiled": tls.tls_hybrid_compiled,
+            "peer_hybrid_carriers": Vec::<String>::new(),
+            "supported_policy_modes": fp_protocol::security::SUPPORTED_POLICY_MODES,
+            "supports_security_floor": true,
+        })
+    }
+
+    fn get_security_floor(&self, iface: &str) -> serde_json::Value {
+        let path = match member_config(&self.dir, iface) {
+            Ok(path) => path,
+            Err(error) => return invalid_iface(error),
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return serde_json::json!({ "error": "no config for iface" });
+        };
+        let Ok(cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return serde_json::json!({ "error": "bad config" });
+        };
+        match cfg.get("local_security_floor") {
+            Some(val) => match serde_json::from_value::<fp_protocol::security::LocalSecurityFloor>(val.clone()) {
+                Ok(floor) => serde_json::json!({
+                    "ok": true,
+                    "iface": iface,
+                    "configured": true,
+                    "security_floor": floor,
+                }),
+                Err(error) => serde_json::json!({
+                    "status": 500,
+                    "error": format!("corrupt local_security_floor: {error}"),
+                }),
+            },
+            None => serde_json::json!({
+                "ok": true,
+                "iface": iface,
+                "configured": false,
+                "security_floor": fp_protocol::security::LocalSecurityFloor::default(),
+            }),
+        }
+    }
+
+    async fn set_security_floor(&self, req: &serde_json::Value) -> serde_json::Value {
+        let iface = req["iface"].as_str().unwrap_or("");
+        let _operation = match self.processes.operation(iface) {
+            Ok(operation) => operation,
+            Err(error) => return lifecycle_error(error),
+        };
+        let _admission = match self.admission() {
+            Ok(admission) => admission,
+            Err(error) => return lifecycle_error(error),
+        };
+        let path = match member_config(&self.dir, iface) {
+            Ok(path) => path,
+            Err(error) => return invalid_iface(error),
+        };
+        let Ok(raw) = std::fs::read_to_string(&path) else {
+            return serde_json::json!({ "error": "no config for iface" });
+        };
+        let Ok(mut cfg) = serde_json::from_str::<serde_json::Value>(&raw) else {
+            return serde_json::json!({ "error": "bad config" });
+        };
+        let Some(floor_val) = req.get("security_floor") else {
+            return serde_json::json!({ "status": 400, "error": "missing security_floor" });
+        };
+        let stored_floor = if floor_val.is_null() {
+            if let Some(obj) = cfg.as_object_mut() {
+                obj.remove("local_security_floor");
+            }
+            None
+        } else {
+            let floor: fp_protocol::security::LocalSecurityFloor = match serde_json::from_value(floor_val.clone()) {
+                Ok(floor) => floor,
+                Err(error) => return serde_json::json!({
+                    "status": 422,
+                    "error": format!("invalid security_floor: {error}"),
+                }),
+            };
+            if floor.peer_authentication == fp_protocol::security::PeerAuthMode::PqRequired {
+                return serde_json::json!({
+                    "status": 422,
+                    "error": "peer_authentication=pq-required is unsupported in this build",
+                });
+            }
+            let encoded = match serde_json::to_value(&floor) {
+                Ok(v) => v,
+                Err(error) => return serde_json::json!({ "status": 500, "error": error.to_string() }),
+            };
+            cfg["local_security_floor"] = encoded;
+            Some(floor)
+        };
+        if let Err(error) = write_json(&path, &cfg, false) {
+            return serde_json::json!({ "status": 500, "error": format!("write failed: {error}") });
+        }
+        if self.processes.contains(iface)
+            && let Err(error) = self.restart(iface, &path).await
+        {
+            return lifecycle_error(error);
+        }
+        serde_json::json!({
+            "ok": true,
+            "iface": iface,
+            "configured": stored_floor.is_some(),
+            "security_floor": stored_floor.unwrap_or_default(),
+        })
     }
 
     fn validate_operation(&self, iface: &str, stopping: bool) -> std::io::Result<()> {
@@ -1181,6 +1311,90 @@ mod tests {
         assert!(set_use_exit(&dir, None, "bogus").is_err());
         // Unknown iface is an error.
         assert!(set_use_exit(&dir, Some("fp9"), "auto").is_err());
+    }
+
+    #[tokio::test]
+    async fn daemon_capabilities_and_isolated_security_floor_round_trip() {
+        let temp = TempDir::new(&["fp0"]);
+        let daemon = Daemon::new(temp.path.clone(), String::new());
+
+        // 1. Capabilities report truthful build constants and zero peer hybrid carriers.
+        let caps = daemon.dispatch(&serde_json::json!({"cmd": "capabilities"})).await;
+        assert_eq!(caps["schema_version"], fp_protocol::security::SECURITY_SCHEMA_VERSION);
+        assert_eq!(caps["relay_protocol_version"], fp_protocol::RELAY_PROTOCOL_VERSION);
+        assert_eq!(caps["peer_hybrid_carriers"], serde_json::json!([]));
+        assert_eq!(caps["supports_security_floor"], true);
+        assert!(caps["tls_providers"].as_array().is_some_and(|a| !a.is_empty()));
+
+        // 2. Default floor readback reports configured=false.
+        let initial = daemon
+            .dispatch(&serde_json::json!({"cmd": "get_security_floor", "iface": "fp0"}))
+            .await;
+        assert_eq!(initial["ok"], true);
+        assert_eq!(initial["configured"], false);
+        assert_eq!(initial["security_floor"]["peer_confidentiality"], "legacy");
+
+        // 3. Unsupported pq-required auth rejected with 422 without modifying config.
+        let orig = temp.read("fp0");
+        let rejected = daemon
+            .dispatch(&serde_json::json!({
+                "cmd": "set_security_floor",
+                "iface": "fp0",
+                "security_floor": {
+                    "peer_confidentiality": "legacy",
+                    "peer_authentication": "pq-required",
+                    "control_tls": "legacy",
+                    "relay_tls_when_used": "legacy"
+                }
+            }))
+            .await;
+        assert_eq!(rejected["status"], 422);
+        assert_eq!(temp.read("fp0"), orig);
+
+        // 4. Valid security floor persists and reads back faithfully.
+        let saved = daemon
+            .dispatch(&serde_json::json!({
+                "cmd": "set_security_floor",
+                "iface": "fp0",
+                "security_floor": {
+                    "peer_confidentiality": "hybrid-preferred",
+                    "peer_authentication": "authenticated-classical",
+                    "control_tls": "verified-tls13",
+                    "relay_tls_when_used": "hybrid-preferred"
+                }
+            }))
+            .await;
+        assert_eq!(saved["ok"], true);
+        assert_eq!(saved["configured"], true);
+        assert_eq!(saved["security_floor"]["peer_confidentiality"], "hybrid-preferred");
+        assert_eq!(saved["security_floor"]["relay_tls_when_used"], "hybrid-preferred");
+
+        let readback = daemon
+            .dispatch(&serde_json::json!({"cmd": "get_security_floor", "iface": "fp0"}))
+            .await;
+        assert_eq!(readback["configured"], true);
+        assert_eq!(readback["security_floor"]["control_tls"], "verified-tls13");
+
+        // 5. Ordinary settings path (e.g. set_kill_switch / apply_provider_settings) never clobbers floor.
+        assert_eq!(set_kill_switch(temp.path.to_str().unwrap(), Some("fp0"), true).unwrap(), 1);
+        let after_settings = daemon
+            .dispatch(&serde_json::json!({"cmd": "get_security_floor", "iface": "fp0"}))
+            .await;
+        assert_eq!(after_settings["configured"], true);
+        assert_eq!(after_settings["security_floor"]["peer_confidentiality"], "hybrid-preferred");
+        assert_eq!(after_settings["security_floor"]["control_tls"], "verified-tls13");
+
+        // 6. Explicit null clears the local security floor.
+        let cleared = daemon
+            .dispatch(&serde_json::json!({
+                "cmd": "set_security_floor",
+                "iface": "fp0",
+                "security_floor": null
+            }))
+            .await;
+        assert_eq!(cleared["ok"], true);
+        assert_eq!(cleared["configured"], false);
+        assert!(temp.read("fp0").get("local_security_floor").is_none());
     }
 }
 
