@@ -51,6 +51,10 @@ pub enum SqlStoreError {
     InvalidInvite,
     #[error("address pool exhausted")]
     PoolExhausted,
+    #[error("security policy revision precondition failed")]
+    RevisionConflict,
+    #[error("invalid security policy: {0}")]
+    InvalidPolicy(String),
     #[error("bad network pool config: {0}")]
     BadPool(String),
     #[error(transparent)]
@@ -208,7 +212,15 @@ impl SqlStore {
             .bind(network_id).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM device_stats WHERE device_id IN (SELECT id FROM device WHERE network_id = $1)")
             .bind(network_id).execute(&mut *tx).await?;
-        for query in ["DELETE FROM invite WHERE network_id = $1", "DELETE FROM route WHERE network_id = $1", "DELETE FROM relay WHERE network_id = $1"] {
+        for query in [
+            "DELETE FROM invite WHERE network_id = $1",
+            "DELETE FROM route WHERE network_id = $1",
+            "DELETE FROM relay WHERE network_id = $1",
+            "DELETE FROM network_security_policy WHERE network_id = $1",
+            "DELETE FROM device_security_capability WHERE network_id = $1",
+            "DELETE FROM device_security_ack WHERE network_id = $1",
+            "DELETE FROM device_credential_ref WHERE network_id = $1",
+        ] {
             sqlx::query(query).bind(network_id).execute(&mut *tx).await?;
         }
         db::bump_network_epoch(&mut *tx, network_id).await?;
@@ -617,6 +629,15 @@ impl SqlStore {
         }
         let self_exit = is_exit(&me.id);
         let relays = db::list_relays(&self.pool, &me.network_id).await?;
+        let security = db::get_network_security_policy(&self.pool, &me.network_id)
+            .await?
+            .map(|(rev, json)| {
+                let mut policy: fp_protocol::security::NetworkSecurityPolicy = serde_json::from_str(&json)
+                    .map_err(|e| SqlStoreError::BadPool(format!("corrupt security policy json: {e}")))?;
+                policy.policy_revision = rev.to_string();
+                Ok::<_, SqlStoreError>(policy)
+            })
+            .transpose()?;
         Ok(DeviceConfig {
             overlay_cidrs: vec![net.ipv4_pool, net.ipv6_ula],
             network_id: me.network_id,
@@ -628,6 +649,7 @@ impl SqlStore {
             mtu,
             dns,
             self_exit,
+            security,
         })
     }
 
@@ -712,6 +734,180 @@ impl SqlStore {
     /// Relays usable by a network: those scoped to it plus shared/official ones.
     pub async fn list_relays(&self, network_id: &str) -> Result<Vec<RelayNode>> {
         Ok(db::list_relays(&self.pool, network_id).await?)
+    }
+
+    /// Read a network's security policy (defaults to revision 0 legacy policy when unset).
+    pub async fn get_security_policy(
+        &self,
+        network_id: &str,
+    ) -> Result<(u64, fp_protocol::security::NetworkSecurityPolicy)> {
+        if db::get_network(&self.pool, network_id).await?.is_none() {
+            return Err(SqlStoreError::NetworkNotFound);
+        }
+        match db::get_network_security_policy(&self.pool, network_id).await? {
+            Some((rev, json)) => {
+                let mut policy: fp_protocol::security::NetworkSecurityPolicy = serde_json::from_str(&json)
+                    .map_err(|e| SqlStoreError::BadPool(format!("corrupt security policy json: {e}")))?;
+                policy.policy_revision = rev.to_string();
+                Ok((rev, policy))
+            }
+            None => Ok((0, fp_protocol::security::NetworkSecurityPolicy::default())),
+        }
+    }
+
+    /// Atomically update a network's security policy with optimistic concurrency (`expected_revision`).
+    /// Bumps `config_epoch`, records an audit entry, and publishes watch notification ONLY after commit.
+    pub async fn put_security_policy(
+        &self,
+        network_id: &str,
+        expected_revision: u64,
+        candidate: fp_protocol::security::NetworkSecurityPolicy,
+        actor: &str,
+        now_unix: i64,
+    ) -> Result<(fp_protocol::security::NetworkSecurityPolicy, u64, usize)> {
+        crate::contention::retry("put_security_policy", false, || {
+            self.put_security_policy_once(network_id, expected_revision, candidate.clone(), actor, now_unix)
+        })
+        .await
+    }
+
+    async fn put_security_policy_once(
+        &self,
+        network_id: &str,
+        expected_revision: u64,
+        mut candidate: fp_protocol::security::NetworkSecurityPolicy,
+        actor: &str,
+        now_unix: i64,
+    ) -> Result<(fp_protocol::security::NetworkSecurityPolicy, u64, usize)> {
+        candidate
+            .validate(now_unix)
+            .map_err(|e| SqlStoreError::InvalidPolicy(e.to_string()))?;
+
+        let mut tx = crate::integrity::begin(&self.pool).await?;
+        let net = db::get_network(&mut *tx, network_id)
+            .await?
+            .ok_or(SqlStoreError::NetworkNotFound)?;
+        let current_rev = db::get_network_security_policy(&mut *tx, network_id)
+            .await?
+            .map(|(rev, _)| rev)
+            .unwrap_or(0);
+        if current_rev != expected_revision {
+            return Err(SqlStoreError::RevisionConflict);
+        }
+
+        let new_rev = current_rev.saturating_add(1);
+        candidate.policy_revision = new_rev.to_string();
+        let policy_json = serde_json::to_string(&candidate)
+            .map_err(|e| SqlStoreError::InvalidPolicy(e.to_string()))?;
+        if policy_json.len() > 64 * 1024 {
+            return Err(SqlStoreError::InvalidPolicy("policy payload exceeds 64 KiB limit".into()));
+        }
+
+        db::upsert_network_security_policy(
+            &mut *tx,
+            network_id,
+            new_rev,
+            candidate.schema_version,
+            &policy_json,
+            now_unix,
+        )
+        .await?;
+        db::bump_network_epoch(&mut *tx, network_id).await?;
+        let new_epoch = net.config_epoch.saturating_add(1);
+        let affected_devices = db::list_devices(&mut *tx, network_id)
+            .await?
+            .into_iter()
+            .filter(|d| d.status == DeviceStatus::Active)
+            .count();
+        db::insert_audit_exec(
+            &mut *tx,
+            now_unix,
+            actor,
+            &format!("security_policy network={network_id} revision={new_rev}"),
+        )
+        .await?;
+        tx.commit().await?;
+        self.notify(network_id).await;
+        Ok((candidate, new_epoch, affected_devices))
+    }
+
+    /// Record a device's security capabilities without advancing `config_epoch`.
+    pub async fn upsert_device_security_capabilities(
+        &self,
+        device_id: &str,
+        caps: &fp_protocol::security::DeviceSecurityCapabilities,
+        now_unix: i64,
+    ) -> Result<()> {
+        if caps.schema_version != fp_protocol::security::SECURITY_SCHEMA_VERSION {
+            return Err(SqlStoreError::InvalidPolicy(format!(
+                "unsupported capability schema_version {}",
+                caps.schema_version
+            )));
+        }
+        let json = serde_json::to_string(caps)
+            .map_err(|e| SqlStoreError::InvalidPolicy(e.to_string()))?;
+        if json.len() > 32 * 1024 {
+            return Err(SqlStoreError::InvalidPolicy("capabilities payload exceeds 32 KiB limit".into()));
+        }
+        crate::contention::retry("upsert_device_security_capabilities", false, || async {
+            let mut tx = crate::integrity::begin(&self.pool).await?;
+            let dev = db::get_device(&mut *tx, device_id)
+                .await?
+                .filter(|d| d.status == DeviceStatus::Active)
+                .ok_or(SqlStoreError::DeviceNotFound)?;
+            db::upsert_device_security_capability(
+                &mut *tx,
+                &dev.network_id,
+                device_id,
+                caps.generation,
+                caps.expires_at,
+                &json,
+                now_unix,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
+    }
+
+    /// Idempotently record a device's policy application ACK without advancing `config_epoch`.
+    pub async fn record_device_security_ack(
+        &self,
+        device_id: &str,
+        ack: &fp_protocol::security::DeviceSecurityAck,
+    ) -> Result<()> {
+        if ack.boot_id.trim().is_empty() || ack.boot_id.len() > 128 {
+            return Err(SqlStoreError::InvalidPolicy("boot_id must be 1..=128 chars".into()));
+        }
+        let state_str = serde_json::to_value(ack.state)
+            .ok()
+            .and_then(|v| v.as_str().map(String::from))
+            .ok_or_else(|| SqlStoreError::InvalidPolicy("invalid ack state".into()))?;
+        let reason_str = ack
+            .reason
+            .and_then(|r| serde_json::to_value(r).ok().and_then(|v| v.as_str().map(String::from)));
+        crate::contention::retry("record_device_security_ack", false, || async {
+            let mut tx = crate::integrity::begin(&self.pool).await?;
+            let dev = db::get_device(&mut *tx, device_id)
+                .await?
+                .filter(|d| d.status == DeviceStatus::Active)
+                .ok_or(SqlStoreError::DeviceNotFound)?;
+            db::upsert_device_security_ack(
+                &mut *tx,
+                &dev.network_id,
+                device_id,
+                &ack.boot_id,
+                ack.revision,
+                &state_str,
+                reason_str.as_deref(),
+                ack.observed_at,
+            )
+            .await?;
+            tx.commit().await?;
+            Ok(())
+        })
+        .await
     }
 
     /// A device reports its current candidate endpoints; peers pick them up on

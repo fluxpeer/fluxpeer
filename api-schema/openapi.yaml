@@ -117,6 +117,47 @@ paths:
           description: per-device traffic totals
           content: { application/json: { schema: { type: array, items: { $ref: "#/components/schemas/NetworkDeviceStats" } } } }
         "401": { description: administrator authentication required }
+  /networks/{id}/security-policy:
+    get:
+      summary: Read a network's security policy and ETag revision (administrator only)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      responses:
+        "200":
+          description: current network security policy (revision 0 legacy default when unset)
+          headers:
+            ETag: { schema: { type: string, example: '"rev-0"' } }
+          content: { application/json: { schema: { $ref: "#/components/schemas/NetworkSecurityPolicy" } } }
+        "401": { description: administrator authentication required }
+        "404": { description: network not found }
+    put:
+      summary: Atomically update a network's security policy with optimistic concurrency (administrator only)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+        - { name: If-Match, in: header, required: true, schema: { type: string, example: '"rev-0"' } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/NetworkSecurityPolicy" }
+      responses:
+        "200":
+          description: policy committed, config_epoch incremented, and audit recorded
+          headers:
+            ETag: { schema: { type: string, example: '"rev-1"' } }
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  policy: { $ref: "#/components/schemas/NetworkSecurityPolicy" }
+                  revision: { type: string }
+                  config_epoch: { type: integer }
+                  affected_devices: { type: integer }
+        "401": { description: administrator authentication required }
+        "404": { description: network not found }
+        "412": { description: stale or invalid If-Match revision }
+        "422": { description: unsupported schema_version or invalid policy combination }
+        "428": { description: missing required If-Match header }
   /networks/{id}/resolve/{name}:
     get:
       summary: MagicDNS — resolve an active device name to its overlay addresses
@@ -278,6 +319,34 @@ paths:
       parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
       responses:
         "101": { description: switching protocols (websocket) }
+  /devices/{id}/security-capabilities:
+    put:
+      summary: Advertise this device's compiled security capabilities (device-owned bearer)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeviceSecurityCapabilities" }
+      responses:
+        "204": { description: recorded (does not advance config_epoch) }
+        "401": { description: missing or invalid device bearer }
+        "403": { description: token belongs to another device }
+        "422": { description: invalid capability payload }
+  /devices/{id}/security-ack:
+    post:
+      summary: Submit an idempotent security policy application ACK (device-owned bearer)
+      parameters: [{ name: id, in: path, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DeviceSecurityAck" }
+      responses:
+        "204": { description: recorded (does not advance config_epoch) }
+        "401": { description: missing or invalid device bearer }
+        "403": { description: token belongs to another device }
+        "422": { description: invalid ACK payload }
   /devices/{id}/routes:
     get:
       summary: Read a device's authoritative route approval state
@@ -404,6 +473,8 @@ components:
         relay_protocol_version: { type: integer, example: 2, description: "Current relay wire-protocol version (2 = Noise-authenticated relay handshake)" }
         min_supported_client_protocol_version: { type: integer, example: 1 }
         min_supported_server_protocol_version: { type: integer, example: 1 }
+        security_schema_versions: { type: array, items: { type: integer }, example: [1] }
+        supported_policy_modes: { type: array, items: { type: string }, example: ["legacy", "hybrid-preferred", "hybrid-required"] }
     Network:
       type: object
       properties:
@@ -502,6 +573,44 @@ components:
         self_exit:
           type: boolean
           description: this device itself has an approved default route (is an exit)
+        security:
+          $ref: "#/components/schemas/NetworkSecurityPolicy"
+          nullable: true
+    NetworkSecurityPolicy:
+      type: object
+      required: [schema_version, policy_revision]
+      properties:
+        schema_version: { type: integer, example: 1 }
+        policy_revision: { type: string, example: "1", description: Decimal-encoded monotonic u64 revision }
+        peer_confidentiality: { type: string, enum: [legacy, hybrid-preferred, hybrid-required] }
+        peer_authentication: { type: string, enum: [authenticated-classical, pq-required] }
+        control_tls: { type: string, enum: [legacy, verified-tls13, hybrid-preferred, hybrid-required] }
+        relay_tls_when_used: { type: string, enum: [legacy, verified-tls13, hybrid-preferred, hybrid-required] }
+        legacy_exceptions: { type: array, items: { type: object } }
+        max_offline_seconds: { type: integer, nullable: true }
+    DeviceSecurityCapabilities:
+      type: object
+      required: [schema_version, generation, platform, build_id]
+      properties:
+        schema_version: { type: integer, example: 1 }
+        generation: { type: integer }
+        platform: { type: string }
+        build_id: { type: string }
+        features: { type: array, items: { type: string } }
+        tls_providers: { type: array, items: { type: string } }
+        tls_hybrid_groups: { type: array, items: { type: string } }
+        peer_hybrid_carriers: { type: array, items: { type: string } }
+        credential_ref: { type: string, nullable: true }
+        expires_at: { type: integer, nullable: true }
+    DeviceSecurityAck:
+      type: object
+      required: [boot_id, revision, state, observed_at]
+      properties:
+        boot_id: { type: string }
+        revision: { type: integer }
+        state: { type: string, enum: [unknown, pending, confirming, active, renewing, blocked, expired, revoked, unsupported, stale] }
+        reason: { type: string, nullable: true }
+        observed_at: { type: integer }
     GatewayConfig:
       type: object
       properties:

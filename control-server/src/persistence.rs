@@ -126,6 +126,39 @@ pub async fn migrate(pool: &AnyPool) -> Result<(), sqlx::Error> {
     )
     .execute(pool)
     .await?;
+    // Security policy & device capability/ACK/credential metadata tables (ADR-01 / B02).
+    // Existing databases default to no policy rows (100% legacy compatible).
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS network_security_policy (\
+            network_id TEXT PRIMARY KEY, revision BIGINT NOT NULL, schema_version BIGINT NOT NULL, \
+            policy_json TEXT NOT NULL, updated_at BIGINT NOT NULL)",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS device_security_capability (\
+            network_id TEXT NOT NULL, device_id TEXT NOT NULL, generation BIGINT NOT NULL, \
+            expires_at BIGINT, capabilities_json TEXT NOT NULL, updated_at BIGINT NOT NULL, \
+            PRIMARY KEY (network_id, device_id))",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS device_security_ack (\
+            network_id TEXT NOT NULL, device_id TEXT NOT NULL, boot_id TEXT NOT NULL, \
+            revision BIGINT NOT NULL, state TEXT NOT NULL, reason TEXT, observed_at BIGINT NOT NULL, \
+            PRIMARY KEY (network_id, device_id, boot_id, revision))",
+    )
+    .execute(pool)
+    .await?;
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS device_credential_ref (\
+            network_id TEXT NOT NULL, device_id TEXT NOT NULL, credential_id TEXT NOT NULL, \
+            version BIGINT NOT NULL, status TEXT NOT NULL, not_after BIGINT, updated_at BIGINT NOT NULL, \
+            PRIMARY KEY (network_id, device_id, credential_id))",
+    )
+    .execute(pool)
+    .await?;
     super::integrity::migrate(pool).await?;
     Ok(())
 }
@@ -728,4 +761,109 @@ pub async fn list_audit(pool: &AnyPool, limit: i64) -> Result<Vec<AuditEntry>, s
             action: r.get::<String, _>("action"),
         })
         .collect())
+}
+
+// ── security policy, capabilities & ACKs (B02) ─────────────────────────────
+
+pub async fn get_network_security_policy(
+    pool: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    network_id: &str,
+) -> Result<Option<(u64, String)>, sqlx::Error> {
+    let row = sqlx::query("SELECT revision, policy_json FROM network_security_policy WHERE network_id = $1")
+        .bind(network_id)
+        .fetch_optional(pool)
+        .await?;
+    Ok(row.map(|r| (r.get::<i64, _>("revision") as u64, r.get::<String, _>("policy_json"))))
+}
+
+pub async fn upsert_network_security_policy(
+    pool: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    network_id: &str,
+    revision: u64,
+    schema_version: u32,
+    policy_json: &str,
+    updated_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO network_security_policy (network_id, revision, schema_version, policy_json, updated_at) \
+         VALUES ($1,$2,$3,$4,$5) \
+         ON CONFLICT(network_id) DO UPDATE SET revision=$2, schema_version=$3, policy_json=$4, updated_at=$5",
+    )
+    .bind(network_id)
+    .bind(revision as i64)
+    .bind(i64::from(schema_version))
+    .bind(policy_json)
+    .bind(updated_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn upsert_device_security_capability(
+    pool: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    network_id: &str,
+    device_id: &str,
+    generation: u64,
+    expires_at: Option<i64>,
+    capabilities_json: &str,
+    updated_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO device_security_capability (network_id, device_id, generation, expires_at, capabilities_json, updated_at) \
+         VALUES ($1,$2,$3,$4,$5,$6) \
+         ON CONFLICT(network_id, device_id) DO UPDATE SET generation=$3, expires_at=$4, capabilities_json=$5, updated_at=$6",
+    )
+    .bind(network_id)
+    .bind(device_id)
+    .bind(generation as i64)
+    .bind(expires_at)
+    .bind(capabilities_json)
+    .bind(updated_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn upsert_device_security_ack(
+    pool: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    network_id: &str,
+    device_id: &str,
+    boot_id: &str,
+    revision: u64,
+    state: &str,
+    reason: Option<&str>,
+    observed_at: i64,
+) -> Result<(), sqlx::Error> {
+    sqlx::query(
+        "INSERT INTO device_security_ack (network_id, device_id, boot_id, revision, state, reason, observed_at) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7) \
+         ON CONFLICT(network_id, device_id, boot_id, revision) \
+         DO UPDATE SET state=$5, reason=$6, observed_at=$7",
+    )
+    .bind(network_id)
+    .bind(device_id)
+    .bind(boot_id)
+    .bind(revision as i64)
+    .bind(state)
+    .bind(reason)
+    .bind(observed_at)
+    .execute(pool)
+    .await?;
+    Ok(())
+}
+
+pub async fn insert_audit_exec(
+    pool: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    ts: i64,
+    actor: &str,
+    action: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("INSERT INTO audit (ts, actor, action) VALUES ($1,$2,$3)")
+        .bind(ts)
+        .bind(actor)
+        .bind(action)
+        .execute(pool)
+        .await?;
+    Ok(())
 }

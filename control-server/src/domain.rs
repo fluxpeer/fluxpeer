@@ -143,6 +143,10 @@ pub struct DeviceConfig {
     /// locally forced on via `exit_node: true` or vetoed via `exit_veto: true`).
     #[serde(default)]
     pub self_exit: bool,
+    /// Optional network-wide security policy (ADR-01). Absent on legacy networks
+    /// without an explicit security policy row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<fp_protocol::security::NetworkSecurityPolicy>,
 }
 
 /// Whether `prefix` is a default route (`0.0.0.0/0` or `::/0`) — the marker of

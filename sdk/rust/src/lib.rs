@@ -8,6 +8,7 @@ pub mod key;
 pub mod prefix;
 pub mod types;
 pub mod wgconf;
+pub use fp_protocol::security;
 
 /// Transport identities are 1-128 visible ASCII bytes, without whitespace.
 pub fn valid_relay_identity(value: &str) -> bool {
@@ -156,6 +157,48 @@ pub struct Client {
 }
 
 impl Client {
+    /// Construct a client with an explicit preconfigured `rustls::ClientConfig`
+    /// (for custom trust roots, TLS 1.3-only, or RFC 10024 hybrid key-exchange profiles).
+    /// When `require_https` is `true`, non-`https://` origins fail closed at construction time.
+    /// Redirects remain disabled so bearer credentials never follow a redirect to another origin.
+    pub fn with_tls_config(
+        base: impl Into<String>,
+        password: &str,
+        tls_config: rustls::ClientConfig,
+        require_https: bool,
+    ) -> Self {
+        let base = base.into().trim_end_matches('/').to_string();
+        if require_https && !base.starts_with("https://") {
+            return Self {
+                base,
+                http: Err("strict TLS control policy requires an https:// control-server origin".into()),
+            };
+        }
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .use_preconfigured_tls(tls_config);
+        if !password.is_empty() {
+            match reqwest::header::HeaderValue::from_str(&format!("Bearer {password}")) {
+                Ok(value) => {
+                    let mut headers = reqwest::header::HeaderMap::new();
+                    headers.insert(reqwest::header::AUTHORIZATION, value);
+                    builder = builder.default_headers(headers);
+                }
+                Err(e) => {
+                    return Self {
+                        base,
+                        http: Err(format!("invalid bearer credential header: {e}")),
+                    };
+                }
+            }
+        }
+        Self {
+            base,
+            http: builder.build().map_err(|e| format!("http client build failed: {e}")),
+        }
+    }
+
     /// Construct an anonymous client. Environment credentials are never inherited.
     pub fn new(base: impl Into<String>) -> Self {
         Self::with_password(base, "")
@@ -599,6 +642,80 @@ impl Client {
             .await
             .map_err(Into::into)
     }
+
+    /// Fetch a network's security policy and its `ETag` header (administrator only).
+    pub async fn get_security_policy(
+        &self,
+        network_id: &str,
+    ) -> Result<(security::NetworkSecurityPolicy, Option<String>)> {
+        let resp = self
+            .http()?
+            .get(self.segment_url(&["networks", network_id, "security-policy"])?)
+            .send()
+            .await?
+            .error_for_status()?;
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let policy: security::NetworkSecurityPolicy = resp.json().await?;
+        Ok((policy, etag))
+    }
+
+    /// Update a network's security policy with optimistic concurrency (`If-Match` ETag).
+    pub async fn put_security_policy(
+        &self,
+        network_id: &str,
+        if_match: &str,
+        policy: &security::NetworkSecurityPolicy,
+    ) -> Result<(Value, Option<String>)> {
+        let resp = self
+            .http()?
+            .put(self.segment_url(&["networks", network_id, "security-policy"])?)
+            .header(reqwest::header::IF_MATCH, if_match)
+            .json(policy)
+            .send()
+            .await?
+            .error_for_status()?;
+        let etag = resp
+            .headers()
+            .get(reqwest::header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let body: Value = resp.json().await?;
+        Ok((body, etag))
+    }
+
+    /// Publish this device's security capabilities (device-owned bearer).
+    pub async fn put_device_security_capabilities(
+        &self,
+        device_id: &str,
+        caps: &security::DeviceSecurityCapabilities,
+    ) -> Result<()> {
+        self.http()?
+            .put(self.segment_url(&["devices", device_id, "security-capabilities"])?)
+            .json(caps)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
+
+    /// Submit an idempotent security policy application ACK (device-owned bearer).
+    pub async fn post_device_security_ack(
+        &self,
+        device_id: &str,
+        ack: &security::DeviceSecurityAck,
+    ) -> Result<()> {
+        self.http()?
+            .post(self.segment_url(&["devices", device_id, "security-ack"])?)
+            .json(ack)
+            .send()
+            .await?
+            .error_for_status()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -611,5 +728,19 @@ mod relay_identity_tests {
         for invalid in ["".into(), " ".into(), " edge".into(), "edge ".into(), "edge\tname".into(), "edge\n".into(), "é".into(), "\u{7f}".into(), "a".repeat(129)] {
             assert!(!super::valid_relay_identity(&invalid), "{invalid:?}");
         }
+    }
+
+    #[test]
+    fn strict_tls_client_rejects_plaintext_http_origin() {
+        #[expect(deprecated, reason = "unit test fixture using classical ring provider")]
+        let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+        let tls = rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
+        let client = super::Client::with_tls_config("http://control.example", "secret", tls, true);
+        let err = client.http().unwrap_err().to_string();
+        assert!(err.contains("https://"), "{err}");
     }
 }

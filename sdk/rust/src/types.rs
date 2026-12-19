@@ -52,6 +52,29 @@ pub struct DeviceConfig {
     /// set (unless locally forced/vetoed). Absent on old control servers.
     #[serde(default)]
     pub self_exit: bool,
+    /// Optional network-wide security policy (ADR-01). Absent on old control servers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub security: Option<fp_protocol::security::NetworkSecurityPolicy>,
+}
+
+/// Unified, validated parser for a control-server `DeviceConfig` JSON payload.
+/// Rejects unsupported security schema versions before committing candidate config.
+pub fn parse_device_config(value: &serde_json::Value) -> anyhow::Result<DeviceConfig> {
+    let cfg: DeviceConfig = serde_json::from_value(value.clone())
+        .map_err(|e| anyhow::anyhow!("invalid device config payload: {e}"))?;
+    if let Some(sec) = &cfg.security {
+        if sec.schema_version != fp_protocol::security::SECURITY_SCHEMA_VERSION {
+            anyhow::bail!(
+                "unsupported security policy schema_version {} (supported: {})",
+                sec.schema_version,
+                fp_protocol::security::SECURITY_SCHEMA_VERSION
+            );
+        }
+        let _ = sec
+            .revision_num()
+            .map_err(|e| anyhow::anyhow!("invalid security policy revision: {e}"))?;
+    }
+    Ok(cfg)
 }
 
 #[cfg(test)]
@@ -93,5 +116,46 @@ mod test {
         )
         .expect("new shape must parse");
         assert!(v.self_exit);
+        assert!(v.security.is_none());
+    }
+
+    #[test]
+    fn parse_device_config_accepts_v1_security_and_rejects_unknown_schema() {
+        let valid = serde_json::json!({
+            "network_id": "n1",
+            "config_epoch": 9,
+            "address_v4": "100.72.16.10",
+            "address_v6": null,
+            "peers": [],
+            "security": {
+                "schema_version": 1,
+                "policy_revision": "3",
+                "peer_confidentiality": "hybrid-required",
+                "peer_authentication": "authenticated-classical",
+                "control_tls": "hybrid-required",
+                "relay_tls_when_used": "verified-tls13",
+                "legacy_exceptions": []
+            }
+        });
+        let parsed = parse_device_config(&valid).unwrap();
+        let sec = parsed.security.unwrap();
+        assert_eq!(sec.policy_revision, "3");
+        assert_eq!(
+            sec.peer_confidentiality,
+            fp_protocol::security::ConfidentialityMode::HybridRequired
+        );
+
+        let unknown_schema = serde_json::json!({
+            "network_id": "n1",
+            "config_epoch": 10,
+            "address_v4": null,
+            "address_v6": null,
+            "peers": [],
+            "security": {
+                "schema_version": 99,
+                "policy_revision": "4"
+            }
+        });
+        assert!(parse_device_config(&unknown_schema).is_err());
     }
 }

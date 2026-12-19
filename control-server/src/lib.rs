@@ -59,6 +59,8 @@ struct VersionInfo {
     relay_protocol_version: u32,
     min_supported_client_protocol_version: u32,
     min_supported_server_protocol_version: u32,
+    security_schema_versions: &'static [u32],
+    supported_policy_modes: &'static [&'static str],
 }
 
 async fn health() -> Json<Health> {
@@ -73,6 +75,8 @@ async fn version() -> Json<VersionInfo> {
         relay_protocol_version: RELAY_PROTOCOL_VERSION,
         min_supported_client_protocol_version: MIN_SUPPORTED_CLIENT_PROTOCOL_VERSION,
         min_supported_server_protocol_version: MIN_SUPPORTED_SERVER_PROTOCOL_VERSION,
+        security_schema_versions: fp_protocol::security::SUPPORTED_SECURITY_SCHEMA_VERSIONS,
+        supported_policy_modes: fp_protocol::security::SUPPORTED_POLICY_MODES,
     })
 }
 
@@ -482,6 +486,8 @@ fn sql_status(e: SqlStoreError) -> StatusCode {
         SqlStoreError::DeviceUnauthorized => StatusCode::UNAUTHORIZED,
         SqlStoreError::DeviceForbidden => StatusCode::FORBIDDEN,
         SqlStoreError::PoolExhausted | SqlStoreError::RouteApproved => StatusCode::CONFLICT,
+        SqlStoreError::RevisionConflict => StatusCode::PRECONDITION_FAILED,
+        SqlStoreError::InvalidPolicy(_) => StatusCode::UNPROCESSABLE_ENTITY,
         SqlStoreError::Db(ref error) if error.as_database_error().is_some_and(|e| e.is_unique_violation()) => StatusCode::CONFLICT,
         SqlStoreError::BadPool(_) | SqlStoreError::Db(_) => internal_error(e),
     }
@@ -842,6 +848,115 @@ async fn sql_update_relay(State(store): State<Arc<SqlStore>>, Path(id): Path<Str
     store.update_relay(relay_update(id, req)).await.map(Json).map_err(sql_status)
 }
 
+#[derive(Serialize)]
+struct SecurityPolicyPutResponse {
+    policy: fp_protocol::security::NetworkSecurityPolicy,
+    revision: String,
+    config_epoch: u64,
+    affected_devices: usize,
+}
+
+async fn sql_get_security_policy(
+    State(store): State<Arc<SqlStore>>,
+    Path(network_id): Path<String>,
+) -> Result<(axum::http::HeaderMap, Json<fp_protocol::security::NetworkSecurityPolicy>), StatusCode> {
+    let (rev, policy) = store.get_security_policy(&network_id).await.map_err(sql_status)?;
+    let mut headers = axum::http::HeaderMap::new();
+    let etag = fp_protocol::security::NetworkSecurityPolicy::etag_for_revision(rev);
+    if let Ok(val) = axum::http::HeaderValue::from_str(&etag) {
+        headers.insert(axum::http::header::ETAG, val);
+    }
+    Ok((headers, Json(policy)))
+}
+
+async fn sql_put_security_policy(
+    State(store): State<Arc<SqlStore>>,
+    Path(network_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(policy): Json<fp_protocol::security::NetworkSecurityPolicy>,
+) -> Result<(axum::http::HeaderMap, Json<SecurityPolicyPutResponse>), StatusCode> {
+    let raw_if_match = headers
+        .get(axum::http::header::IF_MATCH)
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or(StatusCode::PRECONDITION_REQUIRED)?;
+    let expected_rev = fp_protocol::security::NetworkSecurityPolicy::parse_if_match(raw_if_match)
+        .ok_or(StatusCode::PRECONDITION_FAILED)?;
+    let (saved, config_epoch, affected_devices) = store
+        .put_security_policy(&network_id, expected_rev, policy, "admin", now_unix())
+        .await
+        .map_err(sql_status)?;
+    let mut resp_headers = axum::http::HeaderMap::new();
+    if let Ok(val) = axum::http::HeaderValue::from_str(&saved.etag()) {
+        resp_headers.insert(axum::http::header::ETAG, val);
+    }
+    let revision = saved.policy_revision.clone();
+    Ok((
+        resp_headers,
+        Json(SecurityPolicyPutResponse {
+            policy: saved,
+            revision,
+            config_epoch,
+            affected_devices,
+        }),
+    ))
+}
+
+async fn require_own_device_token(
+    store: &SqlStore,
+    headers: &axum::http::HeaderMap,
+    device_id: &str,
+) -> Result<(), StatusCode> {
+    let tok = bearer_token(headers)
+        .filter(|v| !v.is_empty())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if store
+        .device_token(device_id)
+        .await
+        .map_err(internal_error)?
+        .is_some_and(|stored| ct_eq(stored.as_bytes(), tok.as_bytes()))
+    {
+        return Ok(());
+    }
+    if store.has_device_token(tok).await.map_err(internal_error)? {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    Err(StatusCode::UNAUTHORIZED)
+}
+
+async fn sql_put_device_security_capabilities(
+    State(store): State<Arc<SqlStore>>,
+    Path(device_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(caps): Json<fp_protocol::security::DeviceSecurityCapabilities>,
+) -> Result<StatusCode, StatusCode> {
+    require_own_device_token(&store, &headers, &device_id).await?;
+    store
+        .upsert_device_security_capabilities(&device_id, &caps, now_unix())
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(sql_status)
+}
+
+async fn sql_post_device_security_ack(
+    State(store): State<Arc<SqlStore>>,
+    Path(device_id): Path<String>,
+    headers: axum::http::HeaderMap,
+    Json(ack): Json<fp_protocol::security::DeviceSecurityAck>,
+) -> Result<StatusCode, StatusCode> {
+    require_own_device_token(&store, &headers, &device_id).await?;
+    store
+        .record_device_security_ack(&device_id, &ack)
+        .await
+        .map(|()| StatusCode::NO_CONTENT)
+        .map_err(sql_status)
+}
+
+async fn unsupported_on_memory_store() -> StatusCode {
+    StatusCode::NOT_IMPLEMENTED
+}
+
 async fn sql_list_relays(
     State(s): State<Arc<SqlStore>>,
     Path(network_id): Path<String>,
@@ -956,6 +1071,8 @@ pub fn sql_router(store: Arc<SqlStore>) -> Router {
         .route("/devices/:id/settings", get(sql_get_device_settings))
         .route("/devices/:id/routes", get(sql_list_device_routes))
         .route("/devices/:id/route-advertisements", post(sql_device_advertise).delete(sql_device_unadvertise))
+        .route("/devices/:id/security-capabilities", put(sql_put_device_security_capabilities))
+        .route("/devices/:id/security-ack", post(sql_post_device_security_ack))
         .route("/devices/:id/watch", get(sql_watch_device))
         .route("/networks/:id/relays", get(sql_list_relays))
         .route("/networks/:id/resolve/:name", get(sql_resolve_name))
@@ -975,6 +1092,7 @@ pub fn sql_router(store: Arc<SqlStore>) -> Router {
         .route("/networks/:id/devices", get(sql_list_devices))
         .route("/networks/:id/devices/import", post(sql_import_devices))
         .route("/networks/:id/stats", get(sql_network_stats))
+        .route("/networks/:id/security-policy", get(sql_get_security_policy).put(sql_put_security_policy))
         .route("/devices/:id", delete(sql_revoke).patch(sql_rename_device))
         .route("/devices/:id/settings", axum::routing::put(sql_set_device_settings))
         .route("/devices/:id/routes", post(sql_advertise_route))
@@ -1014,6 +1132,9 @@ pub fn router(store: Arc<Store>) -> Router {
         .route("/relays", post(register_relay))
         .route("/relays/:id", put(update_relay))
         .route("/networks/:id/relays", get(list_relays))
+        .route("/networks/:id/security-policy", get(unsupported_on_memory_store).put(unsupported_on_memory_store))
+        .route("/devices/:id/security-capabilities", put(unsupported_on_memory_store))
+        .route("/devices/:id/security-ack", post(unsupported_on_memory_store))
         .with_state(store);
     http_limits::apply(Router::new().nest("/api/v1", api), http_limits::configured_timeout())
 }

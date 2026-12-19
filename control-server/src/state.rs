@@ -482,6 +482,7 @@ impl Store {
             mtu: None,
             dns: Vec::new(),
             self_exit,
+            security: None,
         })
     }
 }
