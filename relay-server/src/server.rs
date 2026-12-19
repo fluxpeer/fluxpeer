@@ -267,40 +267,50 @@ impl RelayServer {
             .await
             .map_err(std::io::Error::other)?;
 
-        // 3. Register; `self_tx` carries self-addressed replies (Pong/PeerGone).
+        // 3. Register; `ctrl_tx` prioritizes self-addressed control replies (Pong/PeerGone)
+        // ahead of queued data frames so keepalive replies are never starved by bursts.
         let (self_tx, mut out_rx) = self.hub.connect_authenticated(pubkey, Some(identity));
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<Frame>(64);
         let now = Instant::now();
         let mut bucket = TokenBucket::new(self.cfg.rate_per_sec, self.cfg.burst, now);
         let mut byte_bucket = TokenBucket::new(DEFAULT_BYTES_PER_SEC, DEFAULT_BYTES_BURST, now);
 
-        // 4. Pump: interleave outbound delivery and inbound routing.
-        // Pin the idle sleep outside the loop so outbound traffic never resets it.
-        let idle = tokio::time::sleep(PLAIN_TCP_IDLE_TIMEOUT);
-        tokio::pin!(idle);
-        let reason = loop {
-            tokio::select! {
-                _ = &mut idle => break "idle timeout",
-                outbound = out_rx.recv() => match outbound {
-                    Some(frame) => {
-                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(frame.encode())).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => break "write failed",
-                            Err(_) => break "write timeout",
-                        }
-                    }
-                    None => break "outbound closed",
-                },
-                inbound = receiver.recv() => match inbound {
-                    Ok(bytes) => match Frame::decode(&bytes) {
+        // 4. Full-duplex pump: run read and write concurrently so outbound congestion
+        // never stalls inbound routing or Ping/Pong liveness.
+        let read_fut = async {
+            loop {
+                match tokio::time::timeout(PLAIN_TCP_IDLE_TIMEOUT, receiver.recv()).await {
+                    Err(_) => break "idle timeout",
+                    Ok(Ok(bytes)) => match Frame::decode(&bytes) {
                         Ok((frame, _)) => {
-                            idle.as_mut().reset(tokio::time::Instant::now() + PLAIN_TCP_IDLE_TIMEOUT);
-                            self.handle_inbound(pubkey, frame, &self_tx, &mut bucket, &mut byte_bucket);
+                            self.handle_inbound(pubkey, frame, &self_tx, &ctrl_tx, &mut bucket, &mut byte_bucket);
                         }
                         Err(_) => break "protocol error",
                     },
-                    Err(_) => break "client closed",
-                },
+                    Ok(Err(_)) => break "client closed",
+                }
             }
+        };
+        let write_fut = async {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    Some(ctrl) = ctrl_rx.recv() => ctrl,
+                    outbound = out_rx.recv() => match outbound {
+                        Some(f) => f,
+                        None => break "outbound closed",
+                    },
+                };
+                match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(frame.encode())).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break "write failed",
+                    Err(_) => break "write timeout",
+                }
+            }
+        };
+        let reason = tokio::select! {
+            r = read_fut => r,
+            r = write_fut => r,
         };
 
         // 5. Cleanup (only if this session is still the registered one).
@@ -345,39 +355,48 @@ impl RelayServer {
         )
         .await?;
 
-        // 3. Register; `self_tx` lets us queue self-addressed replies (Pong/PeerGone)
-        // through the same single write path as relayed frames.
+        // 3. Register; `ctrl_tx` prioritizes self-addressed control replies (Pong/PeerGone)
+        // ahead of queued data frames so keepalive replies are never starved by bursts.
         let (self_tx, mut out_rx) = self.hub.connect_authenticated(pubkey, Some(identity));
+        let (ctrl_tx, mut ctrl_rx) = tokio::sync::mpsc::channel::<Frame>(64);
         let now = Instant::now();
         let mut bucket = TokenBucket::new(self.cfg.rate_per_sec, self.cfg.burst, now);
         let mut byte_bucket = TokenBucket::new(DEFAULT_BYTES_PER_SEC, DEFAULT_BYTES_BURST, now);
 
-        // 4. Pump: interleave outbound delivery and inbound routing.
-        // Pin the idle sleep outside the loop so outbound traffic never resets it.
-        let idle = tokio::time::sleep(PLAIN_TCP_IDLE_TIMEOUT);
-        tokio::pin!(idle);
-        let reason = loop {
-            tokio::select! {
-                _ = &mut idle => break "idle timeout",
-                outbound = out_rx.recv() => match outbound {
-                    Some(frame) => {
-                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&frame.encode())).await {
-                            Ok(Ok(())) => {}
-                            Ok(Err(_)) => break "write failed",
-                            Err(_) => break "write timeout",
-                        }
+        // 4. Full-duplex pump: run read and write concurrently so outbound congestion
+        // never stalls inbound routing or Ping/Pong liveness.
+        let read_fut = async {
+            loop {
+                match tokio::time::timeout(PLAIN_TCP_IDLE_TIMEOUT, reader.next_frame()).await {
+                    Err(_) => break "idle timeout",
+                    Ok(Ok(Some(frame))) => {
+                        self.handle_inbound(pubkey, frame, &self_tx, &ctrl_tx, &mut bucket, &mut byte_bucket);
                     }
-                    None => break "outbound closed",
-                },
-                inbound = reader.next_frame() => match inbound {
-                    Ok(Some(frame)) => {
-                        idle.as_mut().reset(tokio::time::Instant::now() + PLAIN_TCP_IDLE_TIMEOUT);
-                        self.handle_inbound(pubkey, frame, &self_tx, &mut bucket, &mut byte_bucket);
-                    }
-                    Ok(None) => break "client closed",
-                    Err(_) => break "protocol/io error",
-                },
+                    Ok(Ok(None)) => break "client closed",
+                    Ok(Err(_)) => break "protocol/io error",
+                }
             }
+        };
+        let write_fut = async {
+            loop {
+                let frame = tokio::select! {
+                    biased;
+                    Some(ctrl) = ctrl_rx.recv() => ctrl,
+                    outbound = out_rx.recv() => match outbound {
+                        Some(f) => f,
+                        None => break "outbound closed",
+                    },
+                };
+                match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&frame.encode())).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(_)) => break "write failed",
+                    Err(_) => break "write timeout",
+                }
+            }
+        };
+        let reason = tokio::select! {
+            r = read_fut => r,
+            r = write_fut => r,
         };
 
         // 5. Cleanup (only if this session is still the registered one).
@@ -391,6 +410,7 @@ impl RelayServer {
         from: PublicKey,
         frame: Frame,
         self_tx: &tokio::sync::mpsc::Sender<Frame>,
+        ctrl_tx: &tokio::sync::mpsc::Sender<Frame>,
         bucket: &mut TokenBucket,
         byte_bucket: &mut TokenBucket,
     ) {
@@ -402,14 +422,12 @@ impl RelayServer {
                     return; // rate-limited: drop silently (best-effort transport)
                 }
                 if let Routed::PeerGone(dst) = self.hub.route_session(from, Some(self_tx), frame) {
-                    let _ = self_tx.try_send(Frame::PeerGone { pubkey: dst });
+                    let _ = ctrl_tx.try_send(Frame::PeerGone { pubkey: dst });
                 }
             }
             Frame::Ping { data } => {
-                if !bucket.allow(now) {
-                    return;
-                }
-                let _ = self_tx.try_send(Frame::Pong { data });
+                // Keepalive Pongs bypass data queue saturation so liveness never starves.
+                let _ = ctrl_tx.try_send(Frame::Pong { data });
             }
             // Pong (RTT tracking later), repeated ClientInfo, or server-only frames: ignore.
             _ => {}
@@ -693,6 +711,73 @@ mod test {
         assert_eq!(read_frame(&mut replacement).await, Frame::RecvPacket { src: key(42), payload: b"replacement".to_vec() });
         drop(victim); old_task.await.unwrap().unwrap(); assert!(server.hub.connected(&key(42)));
         drop(replacement); new_task.await.unwrap().unwrap(); assert_eq!(server.hub.peer_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn relay_server_pong_and_inbound_routing_survive_saturated_outbound_queue() {
+        let server = Arc::new(RelayServer::new(
+            Config { queue_cap: 8, ..Config::default() },
+            Arc::new(AllowAll::default()),
+            fp_crypto::x25519::StaticSecret::from([123; 32]),
+        ));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(server.clone().serve(listener));
+
+        let mut a = TcpStream::connect(addr).await.unwrap();
+        let mut b = TcpStream::connect(addr).await.unwrap();
+        let mut c = TcpStream::connect(addr).await.unwrap();
+        handshake(&mut a, key(1)).await;
+        handshake(&mut b, key(2)).await;
+        handshake(&mut c, key(3)).await;
+
+        // Saturate A's outbound queue from B while A pauses reading.
+        for i in 0..40u8 {
+            write_frame(
+                &mut b,
+                Frame::SendPacket {
+                    dst: key(1),
+                    payload: vec![i; 512],
+                },
+            )
+            .await;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+
+        // A sends Ping AND a packet to C while its own outbound queue is saturated.
+        write_frame(&mut a, Frame::Ping { data: *b"ALIVE123" }).await;
+        write_frame(
+            &mut a,
+            Frame::SendPacket {
+                dst: key(3),
+                payload: b"hello-c".to_vec(),
+            },
+        )
+        .await;
+
+        // C must receive A's packet promptly (server reader is never stalled by A's outbound queue).
+        let got_c = tokio::time::timeout(Duration::from_secs(2), read_frame(&mut c))
+            .await
+            .expect("inbound routing from saturated client must not stall");
+        assert_eq!(
+            got_c,
+            Frame::RecvPacket {
+                src: key(1),
+                payload: b"hello-c".to_vec(),
+            }
+        );
+
+        // When A resumes reading, Pong MUST arrive (never dropped by full data queue).
+        let mut saw_pong = false;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while !saw_pong {
+                if matches!(read_frame(&mut a).await, Frame::Pong { data } if data == *b"ALIVE123") {
+                    saw_pong = true;
+                }
+            }
+        })
+        .await
+        .expect("Pong must not be starved by saturated outbound data queue");
     }
 
 }

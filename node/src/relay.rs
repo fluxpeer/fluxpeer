@@ -35,6 +35,27 @@ impl RelayOut {
     }
 }
 
+fn drain_relay_frames(buf: &mut Vec<u8>, in_tx: &mpsc::Sender<RelayPacket>) -> bool {
+    loop {
+        match RelayFrame::decode(buf) {
+            Ok((RelayFrame::RecvPacket { src, payload }, n)) => {
+                buf.drain(..n);
+                if matches!(in_tx.try_send((src, payload)), Err(mpsc::error::TrySendError::Closed(_))) {
+                    return false;
+                }
+            }
+            Ok((_, n)) => {
+                buf.drain(..n);
+            }
+            Err(RelayProtoError::ShortBuffer { .. }) => return true,
+            Err(_) => {
+                tracing::warn!("relay protocol decode error; reconnecting");
+                return false;
+            }
+        }
+    }
+}
+
 /// Drive the relay protocol over a byte stream (TCP or AnyTLS): handshake, then
 /// spawn reader/writer tasks keyed by peer pubkey. Returns keyed channels.
 pub(crate) async fn connect_relay<S>(mut stream: S, auth: &ClientAuth) -> std::io::Result<(RelayIn, RelaySender)>
@@ -70,69 +91,60 @@ where
 
     let (in_tx, in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
     let (out_tx, mut out_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
-    // ONE task drives read + write + a 3s keepalive Ping. Unifying them means the
-    // connection has a single lifetime: any of EOF, a write error, a failed
-    // keepalive (dead relay, even when idle), or the app dropping `out_tx` ends the
-    // task, drops `in_tx`, and closes `in_rx` — the supervisor's failover signal.
+    // Split read and write into concurrent halves inside one lifetime task so a
+    // congested write never blocks inbound reads/liveness, and inbound delivery
+    // drops on full instead of deadlocking `relay_supervisor` under bidirectional
+    // multi-stream bursts. Exiting either half cancels the other and drops
+    // `in_tx` / `out_rx`, triggering immediate supervisor failover.
     tokio::spawn(async move {
         let _lease = fluxpeer_relay_server::auth::Lease(identity);
-        let mut buf = Vec::new();
-        let mut tmp = [0u8; 4096];
-        let mut ka = tokio::time::interval(Duration::from_secs(3));
-        ka.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let idle = tokio::time::sleep(RELAY_IDLE_TIMEOUT);
-        tokio::pin!(idle);
-        loop {
-            tokio::select! {
-                _ = &mut idle => {
-                    tracing::debug!("relay plain-tcp inbound liveness timeout");
+        let read_fut = async move {
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 8 * 1024];
+            loop {
+                let k = match tokio::time::timeout(RELAY_IDLE_TIMEOUT, rd.read(&mut tmp)).await {
+                    Ok(Ok(0)) | Ok(Err(_)) => return,
+                    Err(_) => {
+                        tracing::debug!("relay plain-tcp inbound liveness timeout");
+                        return;
+                    }
+                    Ok(Ok(k)) => k,
+                };
+                buf.extend_from_slice(&tmp[..k]);
+                if !drain_relay_frames(&mut buf, &in_tx) {
                     return;
                 }
-                _ = ka.tick() => {
-                    match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&RelayFrame::Ping { data: [0u8; 8] }.encode())).await {
-                        Ok(Ok(())) => {}
-                        _ => return,
-                    }
+                if buf.is_empty() && buf.capacity() > 64 * 1024 {
+                    buf.shrink_to(8 * 1024);
                 }
-                out = out_rx.recv() => match out {
-                    Some((dst, payload)) => {
-                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&RelayFrame::SendPacket { dst, payload }.encode())).await {
+            }
+        };
+        let write_fut = async move {
+            let mut ka = tokio::time::interval(Duration::from_secs(3));
+            ka.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ka.tick() => {
+                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&RelayFrame::Ping { data: [0u8; 8] }.encode())).await {
                             Ok(Ok(())) => {}
                             _ => return,
                         }
                     }
-                    None => return, // app dropped the sender → shut down
-                },
-                r = rd.read(&mut tmp) => match r {
-                    Ok(0) | Err(_) => return,
-                    Ok(k) => {
-                        buf.extend_from_slice(&tmp[..k]);
-                        loop {
-                            match RelayFrame::decode(&buf) {
-                                Ok((RelayFrame::RecvPacket { src, payload }, n)) => {
-                                    buf.drain(..n);
-                                    idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
-                                    if in_tx.send((src, payload)).await.is_err() {
-                                        return;
-                                    }
-                                }
-                                Ok((_, n)) => {
-                                    buf.drain(..n);
-                                    idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
-                                }
-                                Err(RelayProtoError::ShortBuffer { .. }) => break,
-                                Err(_) => {
-                                    tracing::warn!("relay protocol decode error; reconnecting");
-                                    return;
-                                }
+                    out = out_rx.recv() => match out {
+                        Some((dst, payload)) => {
+                            match tokio::time::timeout(RELAY_WRITE_TIMEOUT, wr.write_all(&RelayFrame::SendPacket { dst, payload }.encode())).await {
+                                Ok(Ok(())) => {}
+                                _ => return,
                             }
                         }
-                        if buf.is_empty() && buf.capacity() > 64 * 1024 {
-                            buf.shrink_to(8 * 1024);
-                        }
-                    }
-                },
+                        None => return,
+                    },
+                }
             }
+        };
+        tokio::select! {
+            _ = read_fut => {}
+            _ = write_fut => {}
         }
     });
     Ok((in_rx, out_tx))
@@ -166,55 +178,55 @@ pub(crate) async fn connect_relay_bonded(
 
     let (in_tx, in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
     let (out_tx, mut out_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
-    // ONE task drives read + write + a 3s keepalive Ping (matching `connect_relay`).
-    // The relay server enforces a 20s idle timeout on `serve_bonded_conn` and expects
-    // periodic `RelayFrame::Ping` frames; bond-layer yamux activity does not emit them.
+    // Split read and write into concurrent halves inside one lifetime task (matching
+    // `connect_relay`): congested bond writes never block inbound reads/liveness, and
+    // drop-on-full inbound delivery prevents bidirectional channel deadlock.
     tokio::spawn(async move {
         let _lease = fluxpeer_relay_server::auth::Lease(identity);
-        let mut ka = tokio::time::interval(Duration::from_secs(3));
-        ka.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let idle = tokio::time::sleep(RELAY_IDLE_TIMEOUT);
-        tokio::pin!(idle);
-        loop {
-            tokio::select! {
-                _ = &mut idle => {
-                    tracing::debug!("relay bonded inbound liveness timeout");
-                    return;
-                }
-                _ = ka.tick() => {
-                    match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(RelayFrame::Ping { data: [0u8; 8] }.encode())).await {
-                        Ok(Ok(())) => {}
-                        _ => return,
+        let read_fut = async move {
+            loop {
+                let bytes = match tokio::time::timeout(RELAY_IDLE_TIMEOUT, receiver.recv()).await {
+                    Ok(Ok(bytes)) => bytes,
+                    Ok(Err(_)) => return,
+                    Err(_) => {
+                        tracing::debug!("relay bonded inbound liveness timeout");
+                        return;
+                    }
+                };
+                if let Ok((RelayFrame::RecvPacket { src, payload }, _)) = RelayFrame::decode(&bytes) {
+                    match in_tx.try_send((src, payload)) {
+                        Ok(()) | Err(mpsc::error::TrySendError::Full(_)) => {}
+                        Err(mpsc::error::TrySendError::Closed(_)) => return,
                     }
                 }
-                out = out_rx.recv() => match out {
-                    Some((dst, payload)) => {
-                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(RelayFrame::SendPacket { dst, payload }.encode())).await {
+            }
+        };
+        let write_fut = async move {
+            let mut ka = tokio::time::interval(Duration::from_secs(3));
+            ka.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            loop {
+                tokio::select! {
+                    _ = ka.tick() => {
+                        match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(RelayFrame::Ping { data: [0u8; 8] }.encode())).await {
                             Ok(Ok(())) => {}
                             _ => return,
                         }
                     }
-                    None => return, // app dropped the sender → shut down
-                },
-                r = receiver.recv() => match r {
-                    Err(_) => return,
-                    Ok(bytes) => {
-                        match RelayFrame::decode(&bytes) {
-                            Ok((RelayFrame::RecvPacket { src, payload }, _)) => {
-                                idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
-                                if in_tx.send((src, payload)).await.is_err() {
-                                    return;
-                                }
+                    out = out_rx.recv() => match out {
+                        Some((dst, payload)) => {
+                            match tokio::time::timeout(RELAY_WRITE_TIMEOUT, sender.send(RelayFrame::SendPacket { dst, payload }.encode())).await {
+                                Ok(Ok(())) => {}
+                                _ => return,
                             }
-                            Ok(_) => {
-                                // Pong or other valid relay control frame refreshes liveness.
-                                idle.as_mut().reset(tokio::time::Instant::now() + RELAY_IDLE_TIMEOUT);
-                            }
-                            Err(_) => {}
                         }
-                    }
-                },
+                        None => return,
+                    },
+                }
             }
+        };
+        tokio::select! {
+            _ = read_fut => {}
+            _ = write_fut => {}
         }
     });
     Ok((in_rx, out_tx))
@@ -440,7 +452,9 @@ pub(crate) async fn relay_supervisor_with_roam(
                 }
                 out = app_out_rx.recv() => match out {
                     Some(msg) => {
-                        if conn_out.send(msg).await.is_err() {
+                        // Drop on full (best-effort datagram transport): awaiting here
+                        // would stop draining `conn_in` and deadlock bidirectional bursts.
+                        if matches!(conn_out.try_send(msg), Err(mpsc::error::TrySendError::Closed(_))) {
                             break; // writer task died → connection dead
                         }
                     }
@@ -451,7 +465,7 @@ pub(crate) async fn relay_supervisor_with_roam(
                 },
                 inb = conn_in.recv() => match inb {
                     Some(msg) => {
-                        if app_in_tx.send(msg).await.is_err() {
+                        if matches!(app_in_tx.try_send(msg), Err(mpsc::error::TrySendError::Closed(_))) {
                             app_gone = true;
                             break;
                         }
@@ -610,6 +624,147 @@ mod tests {
         drop(app_in);
         tokio::time::timeout(Duration::from_secs(2), supervisor).await.unwrap().unwrap();
         fixture.await.unwrap();
+    }
+
+    /// Regression test for bidirectional multi-stream queue saturation deadlock:
+    /// previously `relay_supervisor` awaited `conn_out.send()` while `connect_relay`
+    /// awaited `in_tx.send()`, creating a permanent AB-BA circular deadlock under
+    /// 4 concurrent streams with >60s 100% packet loss.
+    #[tokio::test]
+    async fn relay_supervisor_never_deadlocks_under_bidirectional_queue_saturation_and_recovers() {
+        let relay_priv = StaticSecret::from([0x77; 32]);
+        let relay_pub = PublicKey::from(&relay_priv).to_bytes();
+        let server = std::sync::Arc::new(fluxpeer_relay_server::server::RelayServer::new(
+            fluxpeer_relay_server::server::Config::default(),
+            std::sync::Arc::new(fluxpeer_relay_server::server::AllowAll::default()),
+            relay_priv,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_task = tokio::spawn(server.clone().serve(listener));
+
+        let a_priv = StaticSecret::from([0x11; 32]);
+        let a_pub = PublicKey::from(&a_priv).to_bytes();
+        let b_priv = StaticSecret::from([0x22; 32]);
+        let b_pub = PublicKey::from(&b_priv).to_bytes();
+
+        let target = RelayTarget {
+            addr,
+            anytls: false,
+            bond: false,
+            bond_links: None,
+            node_id: "stress".into(),
+            public_key: Some(relay_pub),
+        };
+        let (_a_tgt, a_updates) = tokio::sync::watch::channel(vec![target.clone()]);
+        let (_b_tgt, b_updates) = tokio::sync::watch::channel(vec![target]);
+        let (a_roam_tx, a_roam_rx) = tokio::sync::watch::channel(0u64);
+        // Deliberately small app channels (cap 16) to guarantee simultaneous saturation.
+        let (a_out, a_out_rx) = mpsc::channel(16);
+        let (a_in_tx, mut a_in) = mpsc::channel(16);
+        let (b_out, b_out_rx) = mpsc::channel(16);
+        let (b_in_tx, mut b_in) = mpsc::channel(16);
+
+        let sup_a = tokio::spawn(relay_supervisor_with_roam(
+            a_updates,
+            a_priv,
+            a_out_rx,
+            a_in_tx,
+            None,
+            Some(a_roam_rx),
+        ));
+        let sup_b = tokio::spawn(relay_supervisor_with_roam(
+            b_updates,
+            b_priv,
+            b_out_rx,
+            b_in_tx,
+            None,
+            None,
+        ));
+
+        // Wait until both clients have registered on the hub.
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(server.hub().connected(&a_pub) && server.hub().connected(&b_pub)) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both relay clients must connect");
+
+        // Phase 1: 4 concurrent bidirectional burst streams while consumers are paused.
+        let mut writers = Vec::new();
+        for s in 0..4u8 {
+            let ao = a_out.clone();
+            let bo = b_out.clone();
+            writers.push(tokio::spawn(async move {
+                let payload = vec![s; 1200];
+                for _ in 0..400 {
+                    let _ = ao.try_send((b_pub, payload.clone()));
+                    let _ = bo.try_send((a_pub, payload.clone()));
+                }
+            }));
+        }
+        for w in writers {
+            w.await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        while a_in.try_recv().is_ok() {}
+        while b_in.try_recv().is_ok() {}
+
+        // Phase 2: post-burst ping probes MUST deliver 20/20 (0% loss) both ways.
+        async fn recv_matching(
+            rx: &mut mpsc::Receiver<([u8; 32], Vec<u8>)>,
+            expect_src: [u8; 32],
+            expect_tag: &[u8],
+        ) -> Vec<u8> {
+            loop {
+                let (src, p) = rx.recv().await.unwrap();
+                if src == expect_src && p == expect_tag {
+                    return p;
+                }
+            }
+        }
+        for seq in 0..20u32 {
+            let tag = format!("ping-ab-{seq}").into_bytes();
+            a_out.send((b_pub, tag.clone())).await.unwrap();
+            let got = tokio::time::timeout(Duration::from_secs(2), recv_matching(&mut b_in, a_pub, &tag))
+                .await
+                .expect("A -> B post-burst ping stalled (deadlock!)");
+            assert_eq!(got, tag);
+
+            let tag_ba = format!("ping-ba-{seq}").into_bytes();
+            b_out.send((a_pub, tag_ba.clone())).await.unwrap();
+            let got_ba = tokio::time::timeout(Duration::from_secs(2), recv_matching(&mut a_in, b_pub, &tag_ba))
+                .await
+                .expect("B -> A post-burst ping stalled (deadlock!)");
+            assert_eq!(got_ba, tag_ba);
+        }
+
+        // Phase 3: forced reconnect via roam recovers cleanly without hanging.
+        a_roam_tx.send_modify(|v| *v += 1);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let probe = b"post-reconnect-ping".to_vec();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let _ = a_out.try_send((b_pub, probe.clone()));
+                if let Ok(Some((src, p))) = tokio::time::timeout(Duration::from_millis(100), b_in.recv()).await
+                    && src == a_pub
+                    && p == probe
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("post-reconnect ping must recover");
+
+        drop(a_out);
+        drop(b_out);
+        drop(a_in);
+        drop(b_in);
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup_a).await;
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup_b).await;
+        srv_task.abort();
     }
 
 }

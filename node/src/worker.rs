@@ -2135,6 +2135,191 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cross_nat_relay_survives_four_concurrent_bursts_and_ping_recovers_zero_loss() {
+        let relay_priv = StaticSecret::from([0x66u8; 32]);
+        let relay_pub = PublicKey::from(&relay_priv);
+        let server = Arc::new(fluxpeer_relay_server::server::RelayServer::new(
+            fluxpeer_relay_server::server::Config::default(),
+            Arc::new(fluxpeer_relay_server::server::AllowAll::default()),
+            relay_priv,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(server.clone().serve(listener));
+
+        let a_priv = StaticSecret::from([0x13u8; 32]);
+        let a_pub = PublicKey::from(&a_priv);
+        let b_priv = StaticSecret::from([0x27u8; 32]);
+        let b_pub = PublicKey::from(&b_priv);
+
+        let target = crate::relay::RelayTarget {
+            addr: relay_addr,
+            anytls: false,
+            bond: false,
+            bond_links: None,
+            node_id: "burst-test".into(),
+            public_key: Some(*relay_pub.as_bytes()),
+        };
+
+        let spawn_client = |priv_key: StaticSecret, t: crate::relay::RelayTarget| {
+            let (tx, rx) = tokio::sync::watch::channel(vec![t]);
+            let (out_tx, out_rx) = mpsc::channel(64);
+            let (in_tx, in_rx) = mpsc::channel(64);
+            let relay_out = RelayOut::new(out_tx, rx.clone());
+            let task = tokio::spawn(crate::relay::relay_supervisor_with_roam(
+                rx, priv_key, out_rx, in_tx, None, None,
+            ));
+            (relay_out, in_rx, tx, task)
+        };
+
+        let (a_relay_out, mut a_relay_in, _a_keep, a_sup) = spawn_client(a_priv.clone(), target.clone());
+        let (b_relay_out, mut b_relay_in, _b_keep, b_sup) = spawn_client(b_priv.clone(), target);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(server.hub().connected(a_pub.as_bytes()) && server.hub().connected(b_pub.as_bytes())) {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("both peers connect to relay");
+
+        let make_state = |own_priv: StaticSecret,
+                          own_pub: PublicKey,
+                          peer_pub: PublicKey,
+                          peer_ip: &'static str,
+                          relay_out: RelayOut| async move {
+            let udp = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+            let (tun_tx, tun_rx) = mpsc::channel(256);
+            let status = crate::status::registry();
+            let stat = PeerStat::new(vec![peer_ip.into()]);
+            status.write().insert(*peer_pub.as_bytes(), stat.clone());
+            let allowed = Arc::new(arc_swap::ArcSwap::from_pointee(
+                RouteTable::default().with_peer(*peer_pub.as_bytes(), 0, &[peer_ip.to_string()]),
+            ));
+            let peer = Peer::fresh(*peer_pub.as_bytes(), vec![], false, stat, &own_priv);
+            let state = WorkerState {
+                disco_routes: Arc::default(),
+                peers: vec![peer],
+                index_map: IndexTable::new(HashMap::new(), Arc::default(), 0),
+                udp,
+                relay_out: Some(relay_out),
+                own_priv,
+                own_pub,
+                force_relay: true,
+                tun_out: tun_tx,
+                status,
+                allowed,
+            };
+            (state, tun_rx)
+        };
+
+        let (mut a_state, mut a_tun_rx) =
+            make_state(a_priv.clone(), a_pub, b_pub, "100.72.16.2/32", a_relay_out).await;
+        let (mut b_state, mut b_tun_rx) =
+            make_state(b_priv.clone(), b_pub, a_pub, "100.72.16.1/32", b_relay_out).await;
+
+        let make_ipv4 = |src: [u8; 4], dst: [u8; 4], tag: &[u8]| {
+            let mut pkt = vec![0u8; 20 + tag.len()];
+            pkt[0] = 0x45;
+            let len = pkt.len() as u16;
+            pkt[2..4].copy_from_slice(&len.to_be_bytes());
+            pkt[12..16].copy_from_slice(&src);
+            pkt[16..20].copy_from_slice(&dst);
+            pkt[20..].copy_from_slice(tag);
+            pkt
+        };
+
+        let mut wire = [0u8; 2048];
+        let mut gso = crate::gso::GsoBatch::new();
+
+        // 1. Establish Noise session over relay via demand handshake on TUN egress.
+        let init_pkt = make_ipv4([100, 72, 16, 1], [100, 72, 16, 2], b"init");
+        a_state.on_tun_egress(*b_pub.as_bytes(), &init_pkt, &mut wire, &mut gso).await;
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !a_state.peers[0].handshaked || !b_state.peers[0].handshaked {
+                tokio::select! {
+                    Some((src, bytes)) = b_relay_in.recv() => b_state.on_relay_in(src, &bytes, &mut wire).await,
+                    Some((src, bytes)) = a_relay_in.recv() => a_state.on_relay_in(src, &bytes, &mut wire).await,
+                }
+            }
+        })
+        .await
+        .expect("initial relay handshake must succeed");
+
+        // 2. Simulate 4 concurrent bidirectional streams (heavy Noise burst both ways)
+        //    followed by draining both sides (mirrors 4-stream speedtest load).
+        let burst_ab = make_ipv4([100, 72, 16, 1], [100, 72, 16, 2], &[0xAA; 1100]);
+        let burst_ba = make_ipv4([100, 72, 16, 2], [100, 72, 16, 1], &[0xBB; 1100]);
+        for _round in 0..4 {
+            for _ in 0..250 {
+                a_state.on_tun_egress(*b_pub.as_bytes(), &burst_ab, &mut wire, &mut gso).await;
+                b_state.on_tun_egress(*a_pub.as_bytes(), &burst_ba, &mut wire, &mut gso).await;
+            }
+            while let Ok((src, bytes)) = b_relay_in.try_recv() {
+                b_state.on_relay_in(src, &bytes, &mut wire).await;
+            }
+            while let Ok((src, bytes)) = a_relay_in.try_recv() {
+                a_state.on_relay_in(src, &bytes, &mut wire).await;
+            }
+            while a_tun_rx.try_recv().is_ok() {}
+            while b_tun_rx.try_recv().is_ok() {}
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        while let Ok((src, bytes)) = b_relay_in.try_recv() {
+            b_state.on_relay_in(src, &bytes, &mut wire).await;
+        }
+        while let Ok((src, bytes)) = a_relay_in.try_recv() {
+            a_state.on_relay_in(src, &bytes, &mut wire).await;
+        }
+        while a_tun_rx.try_recv().is_ok() {}
+        while b_tun_rx.try_recv().is_ok() {}
+
+        // 3. Post-burst sequential ping probes MUST pass 20/20 (0% loss) both directions.
+        async fn recv_tun_match(
+            state: &mut WorkerState,
+            relay_in: &mut mpsc::Receiver<([u8; 32], Vec<u8>)>,
+            tun_rx: &mut mpsc::Receiver<Vec<u8>>,
+            expected: &[u8],
+            wire: &mut [u8],
+        ) -> Vec<u8> {
+            loop {
+                if let Ok(p) = tun_rx.try_recv()
+                    && p == expected
+                {
+                    return p;
+                }
+                let (src, bytes) = relay_in.recv().await.unwrap();
+                state.on_relay_in(src, &bytes, wire).await;
+            }
+        }
+        for seq in 0..20u32 {
+            let p_ab = make_ipv4([100, 72, 16, 1], [100, 72, 16, 2], format!("icmp-ab-{seq}").as_bytes());
+            a_state.on_tun_egress(*b_pub.as_bytes(), &p_ab, &mut wire, &mut gso).await;
+            let got_b = tokio::time::timeout(
+                Duration::from_secs(2),
+                recv_tun_match(&mut b_state, &mut b_relay_in, &mut b_tun_rx, &p_ab, &mut wire),
+            )
+            .await
+            .expect("post-burst A -> B ping timed out (0% loss required)");
+            assert_eq!(got_b, p_ab);
+
+            let p_ba = make_ipv4([100, 72, 16, 2], [100, 72, 16, 1], format!("icmp-ba-{seq}").as_bytes());
+            b_state.on_tun_egress(*a_pub.as_bytes(), &p_ba, &mut wire, &mut gso).await;
+            let got_a = tokio::time::timeout(
+                Duration::from_secs(2),
+                recv_tun_match(&mut a_state, &mut a_relay_in, &mut a_tun_rx, &p_ba, &mut wire),
+            )
+            .await
+            .expect("post-burst B -> A ping timed out (0% loss required)");
+            assert_eq!(got_a, p_ba);
+        }
+
+        a_sup.abort();
+        b_sup.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
     async fn apply_security_blocks_business_traffic_bidirectional_under_hybrid_required() {
         use fp_protocol::security::{
             ConfidentialityMode, ControlLinkSecurityStatus, EffectiveSecurityPolicy,

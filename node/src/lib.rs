@@ -1798,7 +1798,10 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
                     worker::route_framed(&bytes, &src, &pw, &own_priv, &own_pub)
                 };
                 if let Some(wid) = wid
-                    && wtxs[wid].send(worker::WorkerMsg::RelayIn { src, bytes }).await.is_err()
+                    && matches!(
+                        wtxs[wid].try_send(worker::WorkerMsg::RelayIn { src, bytes }),
+                        Err(mpsc::error::TrySendError::Closed(_))
+                    )
                 {
                     break;
                 }
@@ -1817,7 +1820,10 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
                     worker::route_framed(&bytes, &src, &pw, &own_priv, &own_pub)
                 };
                 if let Some(wid) = wid
-                    && wtxs[wid].send(worker::WorkerMsg::TcpIn { src, bytes }).await.is_err()
+                    && matches!(
+                        wtxs[wid].try_send(worker::WorkerMsg::TcpIn { src, bytes }),
+                        Err(mpsc::error::TrySendError::Closed(_))
+                    )
                 {
                     break;
                 }
