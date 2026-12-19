@@ -85,13 +85,35 @@ impl AnytlsConnector {
 
     pub async fn connect_authenticated(config: Config, authenticator: Option<fp_transport::link::Authenticator>) -> Result<SenderAndReceiver, fp_transport::Error> {
         let anytls_cfg = get_config_cloned();
-        let addr = SocketAddr::new(config.endpoint, config.port);
+        Self::connect_with_config(config, anytls_cfg, None, authenticator).await
+    }
 
-        let tls_config = crate::anytls_util::create_client_config(anytls_cfg.insecure_skip_verify)
-            .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS config: {}", e)))?;
+    /// Connect using an immutable per-dialer `AnytlsConfig` and optional `TlsProfile`
+    /// without mutating process-global state (ADR-02 / B05).
+    pub async fn connect_with_config(
+        config: Config,
+        anytls_cfg: AnytlsConfig,
+        tls_profile: Option<crate::tls_profile::TlsProfile>,
+        authenticator: Option<fp_transport::link::Authenticator>,
+    ) -> Result<SenderAndReceiver, fp_transport::Error> {
+        let addr = SocketAddr::new(config.endpoint, config.port);
+        let tls_config = match &tls_profile {
+            Some(prof) => prof
+                .build_client_config()
+                .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS profile: {e}")))?,
+            None => crate::anytls_util::create_client_config(anytls_cfg.insecure_skip_verify)
+                .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS config: {e}")))?,
+        };
         let tls_connector = Arc::new(tokio_rustls::TlsConnector::from(tls_config));
 
-        let group = crate::bond::build_client_bond(&anytls_cfg, addr, &tls_connector, authenticator).await?;
+        let group = crate::bond::build_client_bond_with_profile(
+            &anytls_cfg,
+            addr,
+            &tls_connector,
+            tls_profile,
+            authenticator,
+        )
+        .await?;
 
         let n = group.alive_count().await;
         tracing::info!(bond_connections = n, "AnyTLS client connected");

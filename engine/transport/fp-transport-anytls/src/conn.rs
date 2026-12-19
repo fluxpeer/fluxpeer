@@ -7,6 +7,7 @@ use crate::anytls_padding::PaddingFactory;
 use crate::anytls_util::{hash_password, send_authentication};
 use crate::config::AnytlsConfig;
 use crate::health::ConnHealth;
+use crate::tls_profile::{TlsObservation, TlsProfile};
 use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -126,6 +127,7 @@ pub struct ManagedConnectionWithStream {
 /// Client-side TLS+yamux connection
 pub struct ManagedConnection {
     pub link_session: Option<fp_transport::link::Session>,
+    pub tls_observation: TlsObservation,
     pub id: usize,
     pub health: Arc<ConnHealth>,
     open_tx: tokio::sync::mpsc::Sender<OpenStreamReq>,
@@ -146,6 +148,7 @@ pub struct AcceptedConnection {
     pub bond_total: u8,
     pub link_index: u32,
     pub link_session: Option<fp_transport::link::Session>,
+    pub tls_observation: TlsObservation,
     pub peer_addr: std::net::SocketAddr,
 }
 
@@ -174,6 +177,20 @@ impl ManagedConnection {
         bond_id: &[u8; 16],
         authenticator: Option<fp_transport::link::Authenticator>,
     ) -> Result<ManagedConnectionWithStream, fp_transport::Error> {
+        Self::connect_with_profile(id, addr, config, tls_connector, None, bond_id, authenticator).await
+    }
+
+    /// Connect one physical AnyTLS link and enforce `profile` immediately after TLS
+    /// handshake completion, BEFORE AnyTLS auth, bond header, or any application bytes.
+    pub async fn connect_with_profile(
+        id: usize,
+        addr: SocketAddr,
+        config: &AnytlsConfig,
+        tls_connector: &tokio_rustls::TlsConnector,
+        profile: Option<&TlsProfile>,
+        bond_id: &[u8; 16],
+        authenticator: Option<fp_transport::link::Authenticator>,
+    ) -> Result<ManagedConnectionWithStream, fp_transport::Error> {
         let health = Arc::new(ConnHealth::new(config));
         let total = config.effective_bond_connections() as u8;
 
@@ -196,12 +213,31 @@ impl ManagedConnection {
         std_tcp.set_nonblocking(true).map_err(fp_transport::Error::IO)?;
         let tcp = TcpStream::from_std(std_tcp).map_err(fp_transport::Error::IO)?;
 
-        let server_name = ServerName::try_from(config.server_name.clone())
+        let sni_name = profile
+            .map(|p| p.server_name.clone())
+            .unwrap_or_else(|| config.server_name.clone());
+        let server_name = ServerName::try_from(sni_name)
             .map_err(|e| fp_transport::Error::UnexpectedResult(format!("invalid SNI: {}", e)))?;
         let mut tls_stream = tokio::time::timeout(config.bond_join_timeout, tls_connector.connect(server_name, tcp))
             .await
             .map_err(|_| fp_transport::Error::UnexpectedResult("TLS handshake timeout".into()))?
             .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS failed: {}", e)))?;
+
+        // Capture real post-handshake TLS observation BEFORE AnyTLS auth or any business bytes.
+        let cert_verified = profile
+            .map(TlsProfile::verifies_certificates)
+            .unwrap_or(!config.insecure_skip_verify);
+        let cfg_gen = profile.map(|p| p.config_generation).unwrap_or(0);
+        let tls_observation = TlsObservation::from_common(tls_stream.get_ref().1, cert_verified, cfg_gen);
+        if let Some(prof) = profile
+            && let Err(reason) = prof.verify_observation(&tls_observation)
+        {
+            drop(tls_stream);
+            return Err(fp_transport::Error::UnexpectedResult(format!(
+                "TLS policy admission rejected ({reason:?}): version={:?} kx_group={:?}",
+                tls_observation.protocol_version, tls_observation.kx_group
+            )));
+        }
 
         let password_hash = hash_password(&config.password);
         let padding = PaddingFactory::default();
@@ -248,7 +284,12 @@ impl ManagedConnection {
         let (open_tx, open_rx) = tokio::sync::mpsc::channel(128);
         let driver = spawn_yamux_driver(yamux_conn, open_rx, health.clone(), id);
 
-        tracing::info!(id, "Bond connection established");
+        tracing::info!(
+            id,
+            tls_version = ?tls_observation.protocol_version,
+            kx_group = ?tls_observation.kx_group,
+            "Bond connection established"
+        );
 
         Ok(ManagedConnectionWithStream {
             conn: Self {
@@ -257,6 +298,7 @@ impl ManagedConnection {
                 open_tx,
                 _driver: driver,
                 link_session,
+                tls_observation,
             },
             stream,
         })
@@ -310,6 +352,16 @@ pub async fn accept_server_connection(
     password_hash: &[u8; 32],
     authenticator: Option<&fp_transport::link::Authenticator>,
 ) -> Result<AcceptedConnection, fp_transport::Error> {
+    accept_server_connection_with_profile(tcp, tls_acceptor, None, password_hash, authenticator).await
+}
+
+pub async fn accept_server_connection_with_profile(
+    tcp: TcpStream,
+    tls_acceptor: &tokio_rustls::TlsAcceptor,
+    profile: Option<&TlsProfile>,
+    password_hash: &[u8; 32],
+    authenticator: Option<&fp_transport::link::Authenticator>,
+) -> Result<AcceptedConnection, fp_transport::Error> {
     let peer_addr = tcp.peer_addr().map_err(fp_transport::Error::IO)?;
     tcp.set_nodelay(true).map_err(fp_transport::Error::IO)?;
 
@@ -317,6 +369,19 @@ pub async fn accept_server_connection(
         .accept(tcp)
         .await
         .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS accept: {}", e)))?;
+
+    let cfg_gen = profile.map(|p| p.config_generation).unwrap_or(0);
+    // Server side validates negotiated TLS version & KX group before accepting auth or payload.
+    let tls_observation = TlsObservation::from_common(tls_stream.get_ref().1, true, cfg_gen);
+    if let Some(prof) = profile
+        && let Err(reason) = prof.verify_observation(&tls_observation)
+    {
+        drop(tls_stream);
+        return Err(fp_transport::Error::UnexpectedResult(format!(
+            "server TLS policy admission rejected ({reason:?}): version={:?} kx_group={:?}",
+            tls_observation.protocol_version, tls_observation.kx_group
+        )));
+    }
 
     let padding = PaddingFactory::default();
     crate::anytls_util::authenticate_client(&mut tls_stream, password_hash, &padding)
@@ -338,6 +403,7 @@ pub async fn accept_server_connection(
         bond_total,
         link_index,
         link_session,
+        tls_observation,
         peer_addr,
     })
 }

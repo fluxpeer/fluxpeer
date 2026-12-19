@@ -22,18 +22,24 @@ mod health;
 #[allow(dead_code)]
 mod pool;
 pub mod stream;
+pub mod tls_profile;
 
 pub use acceptor::AnytlsAcceptor;
 pub use config::AnytlsConfig;
 pub use connector::{AnytlsConnector, build_server_tls, get_config_cloned, set_anytls_config};
 pub use health::BondHealthSummary;
+pub use tls_profile::{
+    HYBRID_GROUP_X25519_MLKEM768, TlsBuildCapabilities, TlsObservation, TlsProfile, TlsProfileError,
+    TlsProviderKind, TlsPurpose, TlsTrustRoots, build_capabilities,
+};
 
 /// Test helpers — exposed for integration tests only
 #[doc(hidden)]
 pub mod __test_helpers {
     pub use crate::anytls_util::{create_client_config, create_server_config, hash_password};
     pub use crate::conn::{
-        AcceptedConnection, ManagedConnection, ManagedConnectionWithStream, accept_server_connection, generate_bond_id,
+        AcceptedConnection, ManagedConnection, ManagedConnectionWithStream, accept_server_connection,
+        accept_server_connection_with_profile, generate_bond_id,
     };
 
     pub fn create_server_tls() -> Result<std::sync::Arc<rustls::ServerConfig>, fp_transport::Error> {

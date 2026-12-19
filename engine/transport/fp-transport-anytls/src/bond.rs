@@ -7,6 +7,7 @@
 use crate::config::AnytlsConfig;
 use crate::conn::ManagedConnection;
 use crate::health::ConnHealth;
+use crate::tls_profile::{TlsObservation, TlsProfile};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -29,6 +30,7 @@ struct Link {
 pub struct BondGroup {
     pub bond_id: [u8; 16],
     pub link_session: parking_lot::RwLock<Option<fp_transport::link::Session>>,
+    observations: parking_lot::RwLock<Vec<TlsObservation>>,
     links: RwLock<Vec<Link>>,
     /// Round-robin cursor for spraying frames across links.
     spray: AtomicUsize,
@@ -54,6 +56,7 @@ impl BondGroup {
         Arc::new(Self {
             bond_id,
             link_session: parking_lot::RwLock::new(None),
+            observations: parking_lot::RwLock::new(Vec::new()),
             links: RwLock::new(Vec::new()),
             spray: AtomicUsize::new(0),
             recv_rx: Mutex::new(rx),
@@ -69,6 +72,14 @@ impl BondGroup {
         if !self.closed.swap(true, Ordering::SeqCst) {
             self.close_notify.notify_waiters();
         }
+    }
+
+    pub fn record_observation(&self, obs: TlsObservation) {
+        self.observations.write().push(obs);
+    }
+
+    pub fn tls_observations(&self) -> Vec<TlsObservation> {
+        self.observations.read().clone()
     }
 
     fn is_closed(&self) -> bool {
@@ -254,6 +265,16 @@ pub async fn build_client_bond(
     tls_connector: &Arc<tokio_rustls::TlsConnector>,
     authenticator: Option<fp_transport::link::Authenticator>,
 ) -> Result<Arc<BondGroup>, fp_transport::Error> {
+    build_client_bond_with_profile(config, addr, tls_connector, None, authenticator).await
+}
+
+pub async fn build_client_bond_with_profile(
+    config: &AnytlsConfig,
+    addr: SocketAddr,
+    tls_connector: &Arc<tokio_rustls::TlsConnector>,
+    profile: Option<TlsProfile>,
+    authenticator: Option<fp_transport::link::Authenticator>,
+) -> Result<Arc<BondGroup>, fp_transport::Error> {
     let bond_id = crate::conn::generate_bond_id();
     let n = config.effective_bond_connections();
     let group = BondGroup::new(bond_id);
@@ -262,21 +283,45 @@ pub async fn build_client_bond(
     // Relay primary must complete before any secondary proof; direct WG callers
     // retain concurrent establishment without a link authentication hook.
     let start = if authenticator.is_some() {
-        let conn = ManagedConnection::connect_authenticated(0, addr, config, tls_connector, &bond_id, authenticator.clone()).await?;
+        let conn = ManagedConnection::connect_with_profile(
+            0,
+            addr,
+            config,
+            tls_connector,
+            profile.as_ref(),
+            &bond_id,
+            authenticator.clone(),
+        )
+        .await?;
         *group.link_session.write() = conn.conn.link_session.clone();
+        group.record_observation(conn.conn.tls_observation.clone());
         group.add_stream(conn.conn.id, conn.conn.health.clone(), conn.stream).await;
         conns.push(conn.conn);
         1
     } else { 0 };
     let results = futures::future::join_all((start..n).map(|i| {
         let authenticator = authenticator.clone();
+        let profile = profile.clone();
         async move {
-        ManagedConnection::connect_authenticated(i, addr, config, tls_connector, &bond_id, authenticator.clone()).await
-    }})).await;
+            ManagedConnection::connect_with_profile(
+                i,
+                addr,
+                config,
+                tls_connector,
+                profile.as_ref(),
+                &bond_id,
+                authenticator,
+            )
+            .await
+        }
+    })).await;
     for result in results {
         match result {
-            Ok(conn) => { group.add_stream(conn.conn.id, conn.conn.health.clone(), conn.stream).await;
-        conns.push(conn.conn); },
+            Ok(conn) => {
+                group.record_observation(conn.conn.tls_observation.clone());
+                group.add_stream(conn.conn.id, conn.conn.health.clone(), conn.stream).await;
+                conns.push(conn.conn);
+            }
             Err(error) => tracing::warn!(%error, "bond connection failed"),
         }
     }
@@ -352,8 +397,19 @@ pub async fn build_client_bond(
             if alive < target {
                 tracing::info!(alive, target, "Replenishing bond connections");
                 let bid = group_for_bg.bond_id;
-                match ManagedConnection::connect_authenticated(next_id, addr, &config_for_bg, &tls_for_bg, &bid, authenticator.clone()).await {
+                match ManagedConnection::connect_with_profile(
+                    next_id,
+                    addr,
+                    &config_for_bg,
+                    &tls_for_bg,
+                    profile.as_ref(),
+                    &bid,
+                    authenticator.clone(),
+                )
+                .await
+                {
                     Ok(cws) => {
+                        group_for_bg.record_observation(cws.conn.tls_observation.clone());
                         group_for_bg
                             .add_stream(cws.conn.id, cws.conn.health.clone(), cws.stream)
                             .await;

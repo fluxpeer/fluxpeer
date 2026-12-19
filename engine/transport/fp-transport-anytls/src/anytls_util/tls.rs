@@ -122,15 +122,21 @@ pub fn create_server_config_from_files_with_provider<P: AsRef<Path>>(
     Ok(Arc::new(config))
 }
 
-/// Certificate verifier that accepts all certificates (for testing only).
+/// Certificate verifier that accepts all certificates (for testing/legacy self-signed only).
 /// Uses the chosen [`CryptoProvider`] for handshake signature verification instead of
 /// hardcoding a separate backend.
 #[derive(Debug)]
-struct NoCertificateVerification {
+pub(crate) struct InsecureVerifier {
     provider: Arc<CryptoProvider>,
 }
 
-impl rustls::client::danger::ServerCertVerifier for NoCertificateVerification {
+impl InsecureVerifier {
+    pub(crate) fn new(provider: Arc<CryptoProvider>) -> Self {
+        Self { provider }
+    }
+}
+
+impl rustls::client::danger::ServerCertVerifier for InsecureVerifier {
     fn verify_server_cert(
         &self,
         _end_entity: &rustls::pki_types::CertificateDer<'_>,
@@ -208,7 +214,7 @@ pub fn create_client_config_with_provider(
 
         config
             .dangerous()
-            .set_certificate_verifier(Arc::new(NoCertificateVerification { provider }));
+            .set_certificate_verifier(Arc::new(InsecureVerifier::new(provider)));
 
         Ok(Arc::new(config))
     } else {
@@ -281,9 +287,7 @@ mod tests {
             .supported_schemes();
         assert!(!expected_schemes.is_empty());
 
-        let verifier = NoCertificateVerification {
-            provider: Arc::clone(&provider),
-        };
+        let verifier = InsecureVerifier::new(Arc::clone(&provider));
         assert_eq!(
             rustls::client::danger::ServerCertVerifier::supported_verify_schemes(&verifier),
             expected_schemes
