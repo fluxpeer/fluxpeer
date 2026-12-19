@@ -1095,9 +1095,11 @@ dependencies = [
 name = "fp-crypto"
 version = "1.0.3"
 dependencies = [
+ "fp-protocol",
  "rand_core 0.6.4",
  "thiserror 2.0.18",
  "x25519-dalek",
+ "zeroize",
 ]
 
 [[package]]
@@ -1110,6 +1112,7 @@ dependencies = [
  "criterion",
  "etherparse",
  "fp-crypto",
+ "fp-protocol",
  "hmac",
  "nix",
  "portable-atomic",
@@ -1261,6 +1264,8 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "bytes",
+ "fp-crypto",
+ "fp-crypto-noise",
  "fp-protocol",
  "fp-transport",
  "futures",

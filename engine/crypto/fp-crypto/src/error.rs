@@ -38,4 +38,12 @@ pub enum Error {
     IfaceSendFailed,
     #[error("NonceExhausted")]
     NonceExhausted,
+    #[error("ProviderUnavailable")]
+    ProviderUnavailable,
+    #[error("UnsupportedPolicy")]
+    UnsupportedPolicy,
+    #[error("InvalidKeyMaterial")]
+    InvalidKeyMaterial,
+    #[error("SessionExpired")]
+    SessionExpired,
 }

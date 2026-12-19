@@ -9,6 +9,8 @@ license.workspace = true
 [dependencies]
 thiserror = { workspace = true }
 x25519-dalek = { workspace = true }
+fp-protocol = { workspace = true }
+zeroize = "1"
 
 [dev-dependencies]
 rand_core = { workspace = true }

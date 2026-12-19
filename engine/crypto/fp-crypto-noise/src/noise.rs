@@ -30,6 +30,12 @@ pub(crate) struct Noise {
     pub(crate) handshake: crate::Handshake,
     /// The crate::N_SESSIONS most recent sessions, index is session id modulo crate::N_SESSIONS
     sessions: [Option<crate::Session>; crate::N_SESSIONS],
+    /// Sanitized security provenance & confirmation state per session slot (C01).
+    slot_meta: [Option<fp_crypto::SlotSecurityMeta>; crate::N_SESSIONS],
+    /// Material provenance bound to this Noise instance's handshake parameters.
+    material_origin: fp_crypto::MaterialOrigin,
+    material_generation: u64,
+    material_expires_at: Option<i64>,
     /// Index of most recently used session
     current: usize,
     /// Responder session awaiting its first authenticated transport packet.
@@ -144,6 +150,29 @@ impl Noise {
         index: u32,
         verifier: Option<crate::Verifier>,
     ) -> Self {
+        Self::new_with_provenance(
+            static_private,
+            peer_static_public,
+            preshared_key,
+            index,
+            verifier,
+            fp_crypto::MaterialOrigin::ClassicalNoiseOnly,
+            0,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new_with_provenance(
+        static_private: crate::x25519::StaticSecret,
+        peer_static_public: crate::x25519::PublicKey,
+        preshared_key: Option<[u8; 32]>,
+        index: u32,
+        verifier: Option<crate::Verifier>,
+        material_origin: fp_crypto::MaterialOrigin,
+        material_generation: u64,
+        material_expires_at: Option<i64>,
+    ) -> Self {
         let static_public = crate::x25519::PublicKey::from(&static_private);
 
         Noise {
@@ -155,12 +184,74 @@ impl Noise {
                 preshared_key,
             ),
             sessions: Default::default(),
+            slot_meta: Default::default(),
+            material_origin,
+            material_generation,
+            material_expires_at,
             current: Default::default(),
             next: None,
             packet_queue: VecDeque::new(),
 
             verifier: verifier.unwrap_or_else(|| crate::Verifier::new(&static_public)),
         }
+    }
+
+    pub(crate) fn slot_snapshot(&self) -> fp_crypto::SessionSlotSnapshot {
+        let mut live_slots = Vec::new();
+        for slot in 0..crate::N_SESSIONS {
+            if self.sessions[slot].is_some()
+                && let Some(meta) = &self.slot_meta[slot]
+            {
+                live_slots.push(meta.clone());
+            }
+        }
+        let active_send = {
+            let slot = self.current % crate::N_SESSIONS;
+            if self.sessions[slot].is_some() {
+                self.slot_meta[slot]
+                    .as_ref()
+                    .filter(|m| m.local_index == self.current)
+                    .cloned()
+            } else {
+                None
+            }
+        };
+        let candidate_next = self.next.and_then(|next_idx| {
+            let slot = next_idx % crate::N_SESSIONS;
+            if self.sessions[slot].is_some() {
+                self.slot_meta[slot]
+                    .as_ref()
+                    .filter(|m| m.local_index == next_idx)
+                    .cloned()
+            } else {
+                None
+            }
+        });
+        fp_crypto::SessionSlotSnapshot {
+            active_send,
+            candidate_next,
+            live_slots,
+        }
+    }
+
+    /// Evict all session slots whose upper-layer security material has expired at `now_unix`.
+    pub(crate) fn purge_expired(&mut self, now_unix: i64) -> usize {
+        let mut evicted = 0usize;
+        for slot in 0..crate::N_SESSIONS {
+            let expired = self.slot_meta[slot]
+                .as_ref()
+                .and_then(|m| m.expires_at_unix)
+                .is_some_and(|exp| exp <= now_unix);
+            if expired && self.sessions[slot].take().is_some() {
+                if let Some(meta) = self.slot_meta[slot].take()
+                    && self.next == Some(meta.local_index)
+                {
+                    self.next = None;
+                }
+                evicted += 1;
+            }
+        }
+        evicted
     }
 
     /// Encapsulate a single packet from the tunnel interface.
@@ -230,9 +321,17 @@ impl Noise {
 
         let (packet, session) = self.handshake.receive_handshake_initialization(p, dst)?;
 
-        // Store new session in ring buffer
+        // Store new session in ring buffer (responder candidate: unconfirmed until first data packet).
         let index = session.local_index();
-        self.sessions[index % crate::N_SESSIONS] = Some(session);
+        let slot = index % crate::N_SESSIONS;
+        self.sessions[slot] = Some(session);
+        self.slot_meta[slot] = Some(fp_crypto::SlotSecurityMeta {
+            local_index: index,
+            origin: self.material_origin,
+            generation: self.material_generation,
+            expires_at_unix: self.material_expires_at,
+            confirmed: false,
+        });
         self.next = Some(index);
 
         tracing::debug!(message = "Sending handshake_response", local_idx = index);
@@ -252,10 +351,17 @@ impl Noise {
 
         let session = self.handshake.receive_handshake_response(p)?;
 
-        // Store new session in ring buffer
+        // Store new session in ring buffer (initiator received authenticated response -> confirmed).
         let l_idx = session.local_index();
         let index = l_idx % crate::N_SESSIONS;
         self.sessions[index] = Some(session);
+        self.slot_meta[index] = Some(fp_crypto::SlotSecurityMeta {
+            local_index: l_idx,
+            origin: self.material_origin,
+            generation: self.material_generation,
+            expires_at_unix: self.material_expires_at,
+            confirmed: true,
+        });
 
         // The response authenticates the new initiator session. Keep old receive
         // slots, but immediately send the confirmation using the new keys.
@@ -293,6 +399,11 @@ impl Noise {
         if self.next == Some(r_idx) {
             self.current = r_idx;
             self.next = None;
+            if let Some(meta) = self.slot_meta[idx].as_mut()
+                && meta.local_index == r_idx
+            {
+                meta.confirmed = true;
+            }
         }
 
         self.validate_decapsulated_packet(decapsulated_packet)

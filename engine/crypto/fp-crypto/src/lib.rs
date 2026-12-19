@@ -12,6 +12,12 @@ pub use raw_crypto::RawCryptor;
 mod error;
 pub use error::Error;
 
+pub mod session_context;
+pub use session_context::{
+    ApprovedEstablishment, MaterialOrigin, SessionMaterialHandle, SessionSecurityContext,
+    SessionSlotSnapshot, SlotSecurityMeta,
+};
+
 pub mod x25519 {
     pub use x25519_dalek::{EphemeralSecret, PublicKey, ReusableSecret, SharedSecret, StaticSecret};
 }

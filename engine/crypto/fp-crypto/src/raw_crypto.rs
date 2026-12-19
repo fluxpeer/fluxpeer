@@ -46,6 +46,31 @@ impl RawCryptor {
             rekey_respond: |this: *mut (), packet: &[u8], dst: &mut [u8]| -> Result<Option<&mut [u8]>, crate::Error> {
                 C::rekey_respond(unsafe { &mut *this.cast::<C>() }, packet, dst)
             },
+            init_handshake_controlled: |own_prikey: crate::x25519::StaticSecret,
+                                        node_pubkey: crate::x25519::PublicKey,
+                                        ctx: crate::SessionSecurityContext|
+             -> Result<(std::ptr::NonNull<()>, Vec<u8>), crate::Error> {
+                C::init_handshake_controlled(own_prikey, node_pubkey, ctx).map(|(crypto, hs)| {
+                    let ptr = std::ptr::NonNull::from(Box::leak(Box::new(crypto))).cast();
+                    (ptr, hs)
+                })
+            },
+            handle_handshake_controlled: |own_prikey: crate::x25519::StaticSecret,
+                                          own_pubkey: crate::x25519::PublicKey,
+                                          packet: &[u8],
+                                          ctx: crate::SessionSecurityContext|
+             -> Result<(std::ptr::NonNull<()>, Option<Vec<u8>>), crate::Error> {
+                C::handle_handshake_controlled(own_prikey, own_pubkey, packet, ctx).map(|(crypto, hs)| {
+                    let ptr = std::ptr::NonNull::from(Box::leak(Box::new(crypto))).cast();
+                    (ptr, hs)
+                })
+            },
+            slot_snapshot: |this: *const ()| -> crate::SessionSlotSnapshot {
+                C::slot_snapshot(unsafe { &*this.cast::<C>() })
+            },
+            purge_expired: |this: *mut (), now_unix: i64| -> usize {
+                C::purge_expired(unsafe { &mut *this.cast::<C>() }, now_unix)
+            },
             drop: |this: *mut ()| drop(unsafe { Box::from_raw(this.cast::<C>()) }),
         };
         RawCryptor { data: None, vtable }
@@ -118,6 +143,55 @@ impl RawCryptor {
         let this = self.data.ok_or(crate::Error::MustHandshakeFirst)?;
         (self.vtable.rekey_respond)(this.as_ptr(), packet, dst)
     }
+
+    /// Controlled initiator handshake with explicit policy & material handle (C01).
+    pub fn init_handshake_controlled(
+        &mut self,
+        own_prikey: crate::x25519::StaticSecret,
+        node_pubkey: crate::x25519::PublicKey,
+        ctx: crate::SessionSecurityContext,
+    ) -> Result<Vec<u8>, crate::Error> {
+        if self.data.is_some() {
+            return Err(crate::Error::AlreadyHandshake);
+        }
+        (self.vtable.init_handshake_controlled)(own_prikey, node_pubkey, ctx).map(|(this, hs)| {
+            self.data = Some(this);
+            hs
+        })
+    }
+
+    /// Controlled responder handshake with explicit policy & material handle (C01).
+    pub fn handle_handshake_controlled(
+        &mut self,
+        own_prikey: crate::x25519::StaticSecret,
+        own_pubkey: crate::x25519::PublicKey,
+        packet: &[u8],
+        ctx: crate::SessionSecurityContext,
+    ) -> Result<Option<Vec<u8>>, crate::Error> {
+        if self.data.is_some() {
+            return Err(crate::Error::AlreadyHandshake);
+        }
+        (self.vtable.handle_handshake_controlled)(own_prikey, own_pubkey, packet, ctx).map(|(this, hs)| {
+            self.data = Some(this);
+            hs
+        })
+    }
+
+    /// Sanitized snapshot of active, candidate, and live receive slots (empty before handshake).
+    pub fn slot_snapshot(&self) -> crate::SessionSlotSnapshot {
+        match self.data {
+            Some(this) => (self.vtable.slot_snapshot)(this.as_ptr()),
+            None => crate::SessionSlotSnapshot::default(),
+        }
+    }
+
+    /// Evict expired session slots at `now_unix`. Returns number of evicted slots.
+    pub fn purge_expired(&mut self, now_unix: i64) -> usize {
+        match self.data {
+            Some(this) => (self.vtable.purge_expired)(this.as_ptr(), now_unix),
+            None => 0,
+        }
+    }
 }
 
 impl Clone for RawCryptor {
@@ -155,6 +229,19 @@ struct VTable {
     get_peer_public: fn(*const ()) -> Result<crate::x25519::PublicKey /* peer pubkey */, crate::Error>,
     rekey_init: for<'a> fn(*mut (), &'a mut [u8]) -> Result<&'a mut [u8], crate::Error>,
     rekey_respond: for<'a, 'b> fn(*mut (), &'b [u8], &'a mut [u8]) -> Result<Option<&'a mut [u8]>, crate::Error>,
+    init_handshake_controlled: fn(
+        crate::x25519::StaticSecret,
+        crate::x25519::PublicKey,
+        crate::SessionSecurityContext,
+    ) -> Result<(std::ptr::NonNull<()>, Vec<u8>), crate::Error>,
+    handle_handshake_controlled: fn(
+        crate::x25519::StaticSecret,
+        crate::x25519::PublicKey,
+        &[u8],
+        crate::SessionSecurityContext,
+    ) -> Result<(std::ptr::NonNull<()>, Option<Vec<u8>>), crate::Error>,
+    slot_snapshot: fn(*const ()) -> crate::SessionSlotSnapshot,
+    purge_expired: fn(*mut (), i64) -> usize,
     drop: unsafe fn(*mut ()),
 }
 

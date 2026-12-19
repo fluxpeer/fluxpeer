@@ -27,4 +27,36 @@ pub trait Cryptor: Sized + Send + Sync {
     fn rekey_respond<'a>(&mut self, _packet: &[u8], _dst: &'a mut [u8]) -> Result<Option<&'a mut [u8]>, crate::Error> {
         Err(crate::Error::UnexpectedPacket)
     }
+
+    /// Controlled initiator handshake with explicit security context and owned material handle.
+    /// Default fails closed with `UnsupportedPolicy`.
+    fn init_handshake_controlled(
+        _own_prikey: crate::x25519::StaticSecret,
+        _node_pubkey: crate::x25519::PublicKey,
+        _ctx: crate::SessionSecurityContext,
+    ) -> Result<(Self, Vec<u8>), crate::Error> {
+        Err(crate::Error::UnsupportedPolicy)
+    }
+
+    /// Controlled responder handshake with explicit security context and owned material handle.
+    /// Default fails closed with `UnsupportedPolicy`.
+    fn handle_handshake_controlled(
+        _own_prikey: crate::x25519::StaticSecret,
+        _own_pubkey: crate::x25519::PublicKey,
+        _packet: &[u8],
+        _ctx: crate::SessionSecurityContext,
+    ) -> Result<(Self, Option<Vec<u8>>), crate::Error> {
+        Err(crate::Error::UnsupportedPolicy)
+    }
+
+    /// Return a sanitized snapshot of active, candidate, and live receive slots.
+    fn slot_snapshot(&self) -> crate::SessionSlotSnapshot {
+        crate::SessionSlotSnapshot::default()
+    }
+
+    /// Evict all session slots whose security material has expired at `now_unix`.
+    /// Returns the number of evicted slots.
+    fn purge_expired(&mut self, _now_unix: i64) -> usize {
+        0
+    }
 }
