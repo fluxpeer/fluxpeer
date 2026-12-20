@@ -263,11 +263,37 @@ impl SqlStore {
     /// endpoint writes (so a guessable `dev-N` id is no longer authority). The token
     /// is returned ONCE here and never echoed by any other endpoint.
     pub async fn enroll(&self, invite_code: &str, name: &str, wg_public_key: &str, now: i64) -> Result<(Device, String)> {
-        let key = fluxpeer_sdk::key::normalize(wg_public_key).ok_or(SqlStoreError::InvalidKey)?;
-        crate::contention::retry("enroll", true, || self.enroll_once(invite_code, name, &key, now)).await
+        self.enroll_with_pq(invite_code, name, wg_public_key, None, None, now).await
     }
 
-    async fn enroll_once(&self, invite_code: &str, name: &str, key: &str, now: i64) -> Result<(Device, String)> {
+    /// Enroll a device with optional verified post-quantum device identity (`ML-DSA-65`).
+    pub async fn enroll_with_pq(
+        &self,
+        invite_code: &str,
+        name: &str,
+        wg_public_key: &str,
+        pq_auth_alg: Option<&str>,
+        pq_public_key: Option<&str>,
+        now: i64,
+    ) -> Result<(Device, String)> {
+        let key = fluxpeer_sdk::key::normalize(wg_public_key).ok_or(SqlStoreError::InvalidKey)?;
+        let alg = pq_auth_alg.map(str::to_owned);
+        let pq_pk = pq_public_key.map(str::to_owned);
+        crate::contention::retry("enroll", true, || {
+            self.enroll_once(invite_code, name, &key, alg.as_deref(), pq_pk.as_deref(), now)
+        })
+        .await
+    }
+
+    async fn enroll_once(
+        &self,
+        invite_code: &str,
+        name: &str,
+        key: &str,
+        pq_auth_alg: Option<&str>,
+        pq_public_key: Option<&str>,
+        now: i64,
+    ) -> Result<(Device, String)> {
         let mut tx = crate::integrity::begin(&self.pool).await?;
         let result = async {
             let invite = db::get_invite(&mut *tx, invite_code).await?.ok_or(SqlStoreError::InvalidInvite)?;
@@ -275,12 +301,35 @@ impl SqlStore {
                 return Err(SqlStoreError::InvalidInvite);
             }
             let net = db::get_network(&mut *tx, &invite.network_id).await?.ok_or(SqlStoreError::NetworkNotFound)?;
+            // Enforce network peer_authentication policy on enrollment:
+            // under `pq-required`, classical-only enrollments fail closed with 422.
+            let network_policy: fp_protocol::security::NetworkSecurityPolicy =
+                db::get_network_security_policy(&mut *tx, &net.id)
+                    .await?
+                    .map(|(_, json)| serde_json::from_str(&json).unwrap_or_default())
+                    .unwrap_or_default();
+            if network_policy.peer_authentication == fp_protocol::security::PeerAuthMode::PqRequired
+                && (pq_auth_alg != Some(fp_crypto::PQ_AUTH_ALG_ML_DSA_65) || pq_public_key.is_none())
+            {
+                return Err(SqlStoreError::InvalidPolicy(
+                    "network requires ML-DSA-65 post-quantum identity for enrollment".into(),
+                ));
+            }
             let devices = db::list_devices(&mut *tx, &net.id).await?;
             let token = crate::auth::random_hex(32);
             if let Some(device) = devices.iter().find(|device| device.status == DeviceStatus::Active && device.wg_public_key == key) {
                 // Only active identities are idempotent; tombstones remain intact.
                 db::set_device_token(&mut *tx, &device.id, &token).await?;
-                return Ok((device.clone(), token));
+                let mut updated = device.clone();
+                if let (Some(alg), Some(pk)) = (pq_auth_alg, pq_public_key)
+                    && (updated.pq_auth_alg.as_deref() != Some(alg) || updated.pq_public_key.as_deref() != Some(pk))
+                {
+                    db::set_device_pq_identity(&mut *tx, &device.id, alg, pk).await?;
+                    db::bump_network_epoch(&mut *tx, &net.id).await?;
+                    updated.pq_auth_alg = Some(alg.to_owned());
+                    updated.pq_public_key = Some(pk.to_owned());
+                }
+                return Ok((updated, token));
             }
             let consumed = sqlx::query("UPDATE invite SET uses = uses + 1 WHERE code = $1 AND (expires_at IS NULL OR expires_at > $2) AND (max_uses IS NULL OR uses < max_uses)")
                 .bind(invite_code).bind(now).execute(&mut *tx).await?.rows_affected();
@@ -290,6 +339,8 @@ impl SqlStore {
                 id: format!("dev-{}", crate::integrity::next(&mut tx).await?),
                 network_id: net.id.clone(), name: name.to_owned(), wg_public_key: key.to_owned(),
                 address_v4: Some(v4.to_string()), address_v6: Some(v6.to_string()), status: DeviceStatus::Active,
+                pq_auth_alg: pq_auth_alg.map(str::to_owned),
+                pq_public_key: pq_public_key.map(str::to_owned),
             };
             db::insert_device(&mut *tx, &device).await?;
             db::set_device_token(&mut *tx, &device.id, &token).await?;
@@ -370,6 +421,7 @@ impl SqlStore {
                     id: format!("dev-{}", crate::integrity::next(&mut tx).await?),
                     network_id: network_id.to_owned(), name: d.name.clone(), wg_public_key: key.clone(),
                     address_v4: d.address_v4.clone(), address_v6: d.address_v6.clone(), status: DeviceStatus::Active,
+                    pq_auth_alg: None, pq_public_key: None,
                 };
                 db::insert_device(&mut *tx, &device).await?;
                 db::set_device_endpoints(&mut *tx, &device.id, &d.endpoints).await?;
@@ -625,6 +677,8 @@ impl SqlStore {
                 allowed_ips,
                 endpoints,
                 exit,
+                pq_auth_alg: d.pq_auth_alg,
+                pq_public_key: d.pq_public_key,
             });
         }
         let self_exit = is_exit(&me.id);
@@ -782,9 +836,11 @@ impl SqlStore {
         candidate
             .validate(now_unix)
             .map_err(|e| SqlStoreError::InvalidPolicy(e.to_string()))?;
-        if candidate.peer_authentication == fp_protocol::security::PeerAuthMode::PqRequired {
+        if candidate.peer_authentication == fp_protocol::security::PeerAuthMode::PqRequired
+            && !fp_crypto::pq_auth::pq_auth_compiled()
+        {
             return Err(SqlStoreError::InvalidPolicy(
-                "peer_authentication=pq-required is not supported by this server".into(),
+                "peer_authentication=pq-required is not supported by this build".into(),
             ));
         }
 

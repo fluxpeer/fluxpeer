@@ -21,13 +21,22 @@ mod connector;
 mod health;
 #[allow(dead_code)]
 mod pool;
+pub mod peer_carrier;
 pub mod stream;
 pub mod tls_profile;
 
+pub use anytls_util::tls::load_cert_and_key_from_files;
 pub use acceptor::AnytlsAcceptor;
 pub use config::AnytlsConfig;
 pub use connector::{AnytlsConnector, build_server_tls, get_config_cloned, set_anytls_config};
 pub use health::BondHealthSummary;
+pub use peer_carrier::{
+    DEFAULT_HYBRID_MATERIAL_TTL_SECS, PEER_CARRIER_FRAME_MAGIC, PEER_EXPORTER_LABEL,
+    PEER_HYBRID_CARRIER_V1, PeerCarrierError, PeerHybridConfig, PeerHybridOutcome,
+    PeerStreamBridge, build_peer_exporter_context, establish_peer_hybrid_initiator,
+    establish_peer_hybrid_responder, is_peer_carrier_frame,
+};
+pub use rustls;
 pub use tls_profile::{
     HYBRID_GROUP_X25519_MLKEM768, TlsBuildCapabilities, TlsObservation, TlsProfile, TlsProfileError,
     TlsProviderKind, TlsPurpose, TlsTrustRoots, build_capabilities,

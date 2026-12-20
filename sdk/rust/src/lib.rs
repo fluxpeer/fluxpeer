@@ -154,6 +154,7 @@ mod import_test {
 pub struct Client {
     base: String,
     http: std::result::Result<reqwest::Client, String>,
+    has_auth: bool,
 }
 
 impl Client {
@@ -172,6 +173,7 @@ impl Client {
             return Self {
                 base,
                 http: Err("strict TLS control policy requires an https:// control-server origin".into()),
+                has_auth: !password.is_empty(),
             };
         }
         let mut builder = reqwest::Client::builder()
@@ -189,6 +191,7 @@ impl Client {
                     return Self {
                         base,
                         http: Err(format!("invalid bearer credential header: {e}")),
+                        has_auth: true,
                     };
                 }
             }
@@ -196,6 +199,7 @@ impl Client {
         Self {
             base,
             http: builder.build().map_err(|e| format!("http client build failed: {e}")),
+            has_auth: !password.is_empty(),
         }
     }
 
@@ -230,7 +234,11 @@ impl Client {
             Ok(builder.redirect(reqwest::redirect::Policy::custom(|attempt| attempt.error("control-server redirects are disabled")))
                 .default_headers(headers).build()?)
         })().map_err(|error| error.to_string());
-        Self { base: base.into().trim_end_matches('/').to_string(), http }
+        Self {
+            base: base.into().trim_end_matches('/').to_string(),
+            http,
+            has_auth: !password.is_empty(),
+        }
     }
 
     fn http(&self) -> Result<&reqwest::Client> {
@@ -329,6 +337,17 @@ impl Client {
     /// derived here and the private key never leaves the process. Returns the created
     /// device (id + overlay address + one-time `auth_token`). Used by `fluxpeer join`.
     pub async fn enroll(&self, invite_code: &str, name: &str, wg_private_key: &str) -> Result<Value> {
+        self.enroll_with_pq(invite_code, name, wg_private_key, None).await
+    }
+
+    /// Enroll a device with optional NIST FIPS 204 ML-DSA-65 proof-of-possession.
+    pub async fn enroll_with_pq(
+        &self,
+        invite_code: &str,
+        name: &str,
+        wg_private_key: &str,
+        pq_keypair: Option<&fp_crypto::PqIdentityKeypair>,
+    ) -> Result<Value> {
         use fp_crypto::x25519::{PublicKey, StaticSecret};
 
         let priv_bytes: [u8; 32] = hex::decode(wg_private_key)
@@ -336,13 +355,19 @@ impl Client {
             .and_then(|v| v.try_into().ok())
             .context("wg_private_key must be 32-byte hex")?;
         let sk = StaticSecret::from(priv_bytes);
-        let pub_hex = hex::encode(PublicKey::from(&sk).to_bytes());
+        let pub_bytes = PublicKey::from(&sk).to_bytes();
+        let pub_hex = hex::encode(pub_bytes);
 
-        let anonymous = Self::new(&self.base);
+        let fallback_anon;
+        let http = if self.has_auth {
+            fallback_anon = Self::new(&self.base);
+            fallback_anon.http()?
+        } else {
+            self.http()?
+        };
 
         // Round 1: fetch an ephemeral server key + challenge id for this public key.
-        let chal: Value = anonymous
-            .http()?
+        let chal: Value = http
             .post(self.url("/enroll/challenge"))
             .json(&json!({ "wg_public_key": pub_hex }))
             .send()
@@ -364,15 +389,29 @@ impl Client {
         // wg_pub) and compares — equal iff we hold wg_priv.
         let proof = hex::encode(sk.diffie_hellman(&PublicKey::from(server_pub)).to_bytes());
 
-        anonymous.http()?
-            .post(self.url("/enroll"))
-            .json(&json!({
-                "invite_code": invite_code,
-                "name": name,
-                "wg_public_key": pub_hex,
-                "challenge_id": challenge_id,
-                "proof": proof,
-            }))
+        let mut payload = json!({
+            "invite_code": invite_code,
+            "name": name,
+            "wg_public_key": pub_hex,
+            "challenge_id": challenge_id,
+            "proof": proof,
+        });
+        if let Some(kp) = pq_keypair {
+            let pq_pub = kp.public_key_bytes();
+            let msg = fp_crypto::pq_auth::build_enroll_pop_message(
+                challenge_id,
+                name,
+                &pub_bytes,
+                &pq_pub,
+            );
+            let sig = kp.sign(&msg).context("ML-DSA-65 enrollment PoP sign failed")?;
+            payload["pq_auth_alg"] = json!(fp_crypto::PQ_AUTH_ALG_ML_DSA_65);
+            payload["pq_public_key"] = json!(hex::encode(&pq_pub));
+            payload["pq_proof"] = json!(hex::encode(&sig));
+        }
+
+        http.post(self.url("/enroll"))
+            .json(&payload)
             .send()
             .await
             .context("request failed")?

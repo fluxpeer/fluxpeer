@@ -147,21 +147,24 @@ async fn control_binary_rejects_pq_required_with_http_422() {
         .send()
         .await
         .expect("put pq-required");
-    assert_eq!(resp.status().as_u16(), 422, "pq-required must be rejected with HTTP 422");
-
-    let current: NetworkSecurityPolicy = http
-        .get(format!("{url}/api/v1/networks/{net_id}/security-policy"))
-        .bearer_auth(&pass)
-        .send()
-        .await
-        .expect("get policy")
-        .error_for_status()
-        .expect("get policy status")
-        .json()
-        .await
-        .expect("policy json");
-    assert_eq!(current.policy_revision, "0");
-    assert_eq!(current.peer_authentication, PeerAuthMode::AuthenticatedClassical);
+    if fp_crypto::pq_auth::pq_auth_compiled() {
+        assert_eq!(resp.status().as_u16(), 200, "pq-required is supported when pq-auth is compiled");
+    } else {
+        assert_eq!(resp.status().as_u16(), 422, "pq-required must be rejected with HTTP 422 without pq-auth");
+        let current: NetworkSecurityPolicy = http
+            .get(format!("{url}/api/v1/networks/{net_id}/security-policy"))
+            .bearer_auth(&pass)
+            .send()
+            .await
+            .expect("get policy")
+            .error_for_status()
+            .expect("get policy status")
+            .json()
+            .await
+            .expect("policy json");
+        assert_eq!(current.policy_revision, "0");
+        assert_eq!(current.peer_authentication, PeerAuthMode::AuthenticatedClassical);
+    }
 }
 
 #[cfg(not(feature = "tls-hybrid"))]

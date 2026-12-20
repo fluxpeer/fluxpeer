@@ -40,6 +40,12 @@ pub struct Device {
     pub address_v4: Option<String>,
     pub address_v6: Option<String>,
     pub status: DeviceStatus,
+    /// Optional post-quantum authentication algorithm (for example `"ML-DSA-65"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_auth_alg: Option<String>,
+    /// Optional hex-encoded post-quantum public key bound to this device at enrollment.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_public_key: Option<String>,
 }
 
 /// An enrollment invite: expiry, use-count limit, network scope.
@@ -114,6 +120,12 @@ pub struct PeerConfig {
     /// prefix in `allowed_ips`.
     #[serde(default)]
     pub exit: bool,
+    /// Optional post-quantum authentication algorithm (for example `"ML-DSA-65"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_auth_alg: Option<String>,
+    /// Optional hex-encoded post-quantum public key for mutual peer verification.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pq_public_key: Option<String>,
 }
 
 /// What a device fetches to configure itself + its peers (config-pull).

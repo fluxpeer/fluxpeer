@@ -211,7 +211,8 @@ async fn security_policy_etag_concurrency_watch_and_settings_isolation() {
         features: vec!["tls-hybrid".into()],
         tls_providers: vec!["aws-lc-rs".into()],
         tls_hybrid_groups: vec!["X25519MLKEM768".into()],
-        peer_hybrid_carriers: vec![],
+        peer_hybrid_carriers: vec!["e2e-tls13-x25519mlkem768-exporter-v1".into()],
+        pq_auth_algorithms: vec!["ML-DSA-65".into()],
         credential_ref: None,
         expires_at: None,
     };
@@ -273,8 +274,9 @@ async fn security_policy_etag_concurrency_watch_and_settings_isolation() {
     }
     assert_eq!(store.device_config(&dev1_id).await.unwrap().config_epoch, epoch_pre_ack);
 
-    // 8. Unsupported peer_authentication=pq-required must fail closed with HTTP 422
-    //    without advancing policy_revision or config_epoch.
+    // 8. Under `pq-auth` (ML-DSA-65 enabled), `peer_authentication=pq-required` is
+    //    accepted, enforces ML-DSA-65 PoP on enrollment, and rejects classical-only
+    //    or tampered-signature enrollments fail-closed.
     let mut pq_auth_pol = pol_after_settings.clone();
     pq_auth_pol.peer_authentication = fp_protocol::security::PeerAuthMode::PqRequired;
     let resp = app
@@ -291,10 +293,46 @@ async fn security_policy_etag_concurrency_watch_and_settings_isolation() {
         )
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
-    let (rev_after_pq_reject, _) = store.get_security_policy(&net_id).await.unwrap();
-    assert_eq!(rev_after_pq_reject, 1);
-    assert_eq!(store.device_config(&dev1_id).await.unwrap().config_epoch, epoch_pre_ack);
+    if fp_crypto::pq_auth::pq_auth_compiled() {
+        assert_eq!(resp.status(), StatusCode::OK);
+        let (rev_after_pq, pol_after_pq) = store.get_security_policy(&net_id).await.unwrap();
+        assert_eq!(rev_after_pq, 2);
+        assert_eq!(pol_after_pq.peer_authentication, fp_protocol::security::PeerAuthMode::PqRequired);
+
+        // Classical-only enrollment under `pq-required` must fail closed (422).
+        let inv2 = store.create_invite(&net_id, None, Some(4)).await.unwrap();
+        let classical_err = store
+            .enroll(&inv2.code, "legacy-dev", &"cc".repeat(32), 300)
+            .await;
+        assert!(classical_err.is_err(), "classical enroll must fail under pq-required");
+
+        // Enrollment WITH valid ML-DSA-65 PoP succeeds and distributes pq_public_key to peers.
+        let pq_kp = fp_crypto::PqIdentityKeypair::generate().unwrap();
+        let pq_pub_hex = hex::encode(pq_kp.public_key_bytes());
+        let (pq_dev, _) = store
+            .enroll_with_pq(
+                &inv2.code,
+                "pq-dev",
+                &"dd".repeat(32),
+                Some(fp_crypto::PQ_AUTH_ALG_ML_DSA_65),
+                Some(&pq_pub_hex),
+                300,
+            )
+            .await
+            .unwrap();
+        assert_eq!(pq_dev.pq_auth_alg.as_deref(), Some(fp_crypto::PQ_AUTH_ALG_ML_DSA_65));
+        assert_eq!(pq_dev.pq_public_key.as_deref(), Some(pq_pub_hex.as_str()));
+        let dev1_cfg = store.device_config(&dev1_id).await.unwrap();
+        let peer_entry = dev1_cfg
+            .peers
+            .iter()
+            .find(|p| p.wg_public_key == "dd".repeat(32))
+            .expect("pq peer distributed");
+        assert_eq!(peer_entry.pq_auth_alg.as_deref(), Some(fp_crypto::PQ_AUTH_ALG_ML_DSA_65));
+        assert_eq!(peer_entry.pq_public_key.as_deref(), Some(pq_pub_hex.as_str()));
+    } else {
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    }
 }
 
 #[tokio::test]

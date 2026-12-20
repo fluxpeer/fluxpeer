@@ -120,11 +120,20 @@ async fn enroll(token: &str, name: Option<String>) -> std::io::Result<Enrollment
     let JoinToken { ctrl, code } = decode_token(token)?;
     let name = name.unwrap_or_else(default_name);
 
-    // enroll derives the public key + ECDH proof-of-possession from the private key.
+    // enroll derives the public key + ECDH proof-of-possession from the private key,
+    // plus NIST FIPS 204 ML-DSA-65 identity proof-of-possession when compiled in.
     let (priv_hex, _pub_hex) = keypair()?;
+    let pq_kp = if fp_crypto::pq_auth::pq_auth_compiled() {
+        Some(
+            fp_crypto::PqIdentityKeypair::generate()
+                .map_err(|e| Error::other(format!("ML-DSA-65 keygen failed: {e}")))?,
+        )
+    } else {
+        None
+    };
     let client = Client::new(ctrl.clone());
     let dev = client
-        .enroll(&code, &name, &priv_hex)
+        .enroll_with_pq(&code, &name, &priv_hex, pq_kp.as_ref())
         .await
         .map_err(|e| Error::other(format!("enroll failed: {e:#}")))?;
     let device_id = dev["id"]
@@ -135,10 +144,20 @@ async fn enroll(token: &str, name: Option<String>) -> std::io::Result<Enrollment
     // can authenticate its control-server calls (config pull / endpoints / routes).
     let auth_token = dev["auth_token"].as_str().unwrap_or_default().to_string();
 
-    Ok(Enrollment { config: serde_json::json!({
+    let mut cfg = serde_json::json!({
         "private_key": priv_hex, "device_id": device_id, "control_server": ctrl,
         "auth_token": auth_token, "prefix_len": 24,
-    }), name, address: dev["address_v4"].as_str().unwrap_or("(pending)").to_string() })
+    });
+    if let Some(kp) = pq_kp {
+        let seed = kp.seed_bytes();
+        cfg["pq_private_seed"] = serde_json::json!(hex::encode(seed.as_ref()));
+    }
+
+    Ok(Enrollment {
+        config: cfg,
+        name,
+        address: dev["address_v4"].as_str().unwrap_or("(pending)").to_string(),
+    })
 }
 
 pub async fn join(token: &str, name: Option<String>, out: Option<String>, no_run: bool) -> std::io::Result<()> {

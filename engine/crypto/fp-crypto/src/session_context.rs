@@ -86,6 +86,9 @@ pub struct SessionSecurityContext {
     pub local_device_id: String,
     pub peer_pubkey: [u8; 32],
     pub material: Option<SessionMaterialHandle>,
+    /// Verified NIST FIPS 204 ML-DSA-65 proof bound to `peer_pubkey` (required when
+    /// `policy.peer_authentication == PeerAuthMode::PqRequired`).
+    pub pq_auth_proof: Option<crate::PqAuthProof>,
     pub now_unix: i64,
 }
 
@@ -95,15 +98,25 @@ pub struct ApprovedEstablishment {
     pub origin: MaterialOrigin,
     pub generation: u64,
     pub expires_at_unix: Option<i64>,
+    pub pq_authenticated: bool,
 }
 
 impl SessionSecurityContext {
     /// Single admission gate shared by both initiator and responder controlled paths.
     /// Never mints a fake protected handle when no approved provider/material is present.
     pub fn admit(&self) -> Result<ApprovedEstablishment, crate::Error> {
-        // G3 PQ authentication is not yet implemented; fail closed.
+        let pq_authenticated = match &self.pq_auth_proof {
+            Some(proof) if proof.peer_x25519_pubkey() == &self.peer_pubkey => true,
+            Some(_) => return Err(crate::Error::IdentityUnverified),
+            None => false,
+        };
         if self.policy.peer_authentication == PeerAuthMode::PqRequired {
-            return Err(crate::Error::UnsupportedPolicy);
+            if !crate::pq_auth::pq_auth_compiled() {
+                return Err(crate::Error::ProviderUnavailable);
+            }
+            if !pq_authenticated {
+                return Err(crate::Error::IdentityUnverified);
+            }
         }
 
         let peer_hex = hex_encode_32(&self.peer_pubkey);
@@ -114,6 +127,7 @@ impl SessionSecurityContext {
                 origin: MaterialOrigin::ClassicalNoiseOnly,
                 generation: 0,
                 expires_at_unix: None,
+                pq_authenticated,
             }),
             ConfidentialityMode::HybridRequired => {
                 let handle = self.material.as_ref().ok_or(crate::Error::ProviderUnavailable)?;
@@ -131,6 +145,7 @@ impl SessionSecurityContext {
                     origin: handle.origin(),
                     generation: handle.generation(),
                     expires_at_unix: Some(handle.expires_at_unix()),
+                    pq_authenticated,
                 })
             }
             ConfidentialityMode::HybridPreferred => {
@@ -149,6 +164,7 @@ impl SessionSecurityContext {
                         origin: handle.origin(),
                         generation: handle.generation(),
                         expires_at_unix: Some(handle.expires_at_unix()),
+                        pq_authenticated,
                     });
                 }
                 // Without hybrid material, only an explicit, matching, unexpired legacy exception
@@ -163,6 +179,7 @@ impl SessionSecurityContext {
                         origin: MaterialOrigin::ClassicalNoiseOnly,
                         generation: 0,
                         expires_at_unix: Some(ex.expires_at_unix),
+                        pq_authenticated,
                     }),
                     Some(_) => Err(crate::Error::SessionExpired),
                     None => Err(crate::Error::ProviderUnavailable),

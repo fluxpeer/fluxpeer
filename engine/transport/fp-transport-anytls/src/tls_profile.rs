@@ -22,16 +22,18 @@ pub const HYBRID_GROUP_X25519_MLKEM768: &str = "X25519MLKEM768";
 pub struct TlsBuildCapabilities {
     pub providers: Vec<&'static str>,
     pub hybrid_groups: Vec<&'static str>,
+    pub peer_hybrid_carriers: Vec<&'static str>,
     pub tls_hybrid_compiled: bool,
 }
 
-/// Report the TLS cryptographic providers and hybrid groups compiled into this build.
+/// Report the TLS cryptographic providers, hybrid groups, and peer carriers compiled into this build.
 pub fn build_capabilities() -> TlsBuildCapabilities {
     #[cfg(feature = "tls-hybrid")]
     {
         TlsBuildCapabilities {
             providers: vec!["aws-lc-rs", "ring"],
             hybrid_groups: vec![HYBRID_GROUP_X25519_MLKEM768],
+            peer_hybrid_carriers: vec![crate::peer_carrier::PEER_HYBRID_CARRIER_V1],
             tls_hybrid_compiled: true,
         }
     }
@@ -40,6 +42,7 @@ pub fn build_capabilities() -> TlsBuildCapabilities {
         TlsBuildCapabilities {
             providers: vec!["ring"],
             hybrid_groups: vec![],
+            peer_hybrid_carriers: vec![],
             tls_hybrid_compiled: false,
         }
     }

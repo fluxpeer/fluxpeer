@@ -10,17 +10,77 @@ use tokio::net::UdpSocket;
 use crate::config::Config;
 use crate::util::{DISCO_MAGIC, disco_dgram};
 
+fn parse_control_tls_mode_env() -> Option<fp_protocol::security::TlsLinkMode> {
+    let raw = std::env::var("FLUXPEER_CONTROL_TLS_MODE").ok()?;
+    match raw.trim() {
+        "legacy" => Some(fp_protocol::security::TlsLinkMode::Legacy),
+        "verified-tls13" => Some(fp_protocol::security::TlsLinkMode::VerifiedTls13),
+        "hybrid-preferred" => Some(fp_protocol::security::TlsLinkMode::HybridPreferred),
+        "hybrid-required" => Some(fp_protocol::security::TlsLinkMode::HybridRequired),
+        _ => None,
+    }
+}
+
+/// Build an explicit `rustls::ClientConfig` for control-plane HTTPS connections
+/// enforcing `mode` (`verified-tls13`, `hybrid-preferred`, or `hybrid-required`).
+pub fn build_control_tls_client_config(
+    mode: fp_protocol::security::TlsLinkMode,
+    server_name: &str,
+    ca_pem: Option<Vec<u8>>,
+) -> Result<fp_transport_anytls::rustls::ClientConfig, fp_transport_anytls::TlsProfileError> {
+    let roots = match ca_pem {
+        Some(pem) => fp_transport_anytls::TlsTrustRoots::CustomPem(pem),
+        None => fp_transport_anytls::TlsTrustRoots::MozillaWebpki,
+    };
+    let profile = fp_transport_anytls::TlsProfile::strict(
+        fp_transport_anytls::TlsPurpose::ControlPlane,
+        mode,
+        server_name,
+        roots,
+        1,
+    );
+    profile.build_client_config().map(|arc| (*arc).clone())
+}
+
 /// Build an SDK client that carries this device's auth token as the bearer, so the
 /// control-server authorizes its `/devices/:id/*` calls (config pull / endpoints /
 /// routes). Empty token → no header (rejected by a token-enforcing server).
 pub(crate) fn mk_client(cfg: &Config) -> Client {
-    if let Some(resolver) = &cfg.carrier_dns {
-        return Client::with_password_and_resolver(cfg.control_server.clone(), cfg.auth_token.as_deref().unwrap_or_default(), resolver.clone());
+    let token = cfg.auth_token.as_deref().unwrap_or_default();
+    let env_mode = parse_control_tls_mode_env().unwrap_or(fp_protocol::security::TlsLinkMode::Legacy);
+    let mode = cfg.local_security_floor.control_tls.stricter(env_mode);
+    if mode != fp_protocol::security::TlsLinkMode::Legacy {
+        let host = crate::util::url_host(&cfg.control_server).unwrap_or_else(|_| "localhost".into());
+        let ca_pem = std::env::var("FLUXPEER_CONTROL_TLS_CA")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .and_then(|path| std::fs::read(&path).ok());
+        match build_control_tls_client_config(mode, &host, ca_pem) {
+            Ok(tls_cfg) => return Client::with_tls_config(cfg.control_server.clone(), token, tls_cfg, true),
+            Err(error) => {
+                tracing::error!(?mode, %error, "strict control_tls configuration failed; failing closed");
+                return Client::with_tls_config(
+                    "http://invalid.control.tls.policy",
+                    token,
+                    fp_transport_anytls::TlsProfile::strict(
+                        fp_transport_anytls::TlsPurpose::ControlPlane,
+                        fp_protocol::security::TlsLinkMode::VerifiedTls13,
+                        "invalid",
+                        fp_transport_anytls::TlsTrustRoots::MozillaWebpki,
+                        1,
+                    )
+                    .build_client_config()
+                    .map(|a| (*a).clone())
+                    .expect("classical tls fallback config for fail-closed client"),
+                    true,
+                );
+            }
+        }
     }
-    Client::with_password(
-        cfg.control_server.clone(),
-        cfg.auth_token.as_deref().unwrap_or_default(),
-    )
+    if let Some(resolver) = &cfg.carrier_dns {
+        return Client::with_password_and_resolver(cfg.control_server.clone(), token, resolver.clone());
+    }
+    Client::with_password(cfg.control_server.clone(), token)
 }
 
 /// Only the configured control hostname can resolve through these pins. Updating
@@ -80,6 +140,8 @@ pub(crate) struct PeerInfo {
     /// (`exit: true`), or — against an OLD control-server without the field — it
     /// carries a default prefix in `allowed_ips` (compatibility inference).
     pub(crate) exit: bool,
+    /// Optional NIST FIPS 204 ML-DSA-65 public key distributed by control-server.
+    pub(crate) pq_public_key: Option<Vec<u8>>,
 }
 
 pub(crate) struct Resolved {
@@ -401,12 +463,21 @@ pub(crate) fn parse_peers(conf: &serde_json::Value) -> Vec<PeerInfo> {
                         Some(v) => v,
                         None => allowed_ips.iter().any(|c| is_default_prefix(c)),
                     };
+                    let pq_public_key = if p["pq_auth_alg"].as_str() == Some(fp_crypto::PQ_AUTH_ALG_ML_DSA_65) {
+                        p["pq_public_key"]
+                            .as_str()
+                            .and_then(|s| hex::decode(s).ok())
+                            .filter(|b| b.len() == fp_crypto::ML_DSA_65_PUBLIC_KEY_LEN)
+                    } else {
+                        None
+                    };
                     Some(PeerInfo {
                         pubkey,
                         candidates,
                         allowed_ips,
                         overlay: p["address_v4"].as_str().and_then(|s| s.parse().ok()),
                         exit,
+                        pq_public_key,
                     })
                 })
                 .collect()
@@ -839,6 +910,7 @@ mod tests {
             allowed_ips: allowed.iter().map(|s| s.to_string()).collect(),
             overlay: None,
             exit,
+            pq_public_key: None,
         }
     }
 

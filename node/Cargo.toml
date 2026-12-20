@@ -5,7 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [features]
-default = []
+default = ["tls-hybrid"]
 tls-hybrid = ["fp-transport-anytls/tls-hybrid", "fluxpeer-relay-server/tls-hybrid"]
 
 [[bin]]
@@ -22,10 +22,10 @@ fp-crypto-noise = { path = "../engine/crypto/fp-crypto-noise" }
 fp-protocol = { workspace = true }
 fp-disco = { path = "../engine/net/fp-disco" }
 fp-path = { path = "../engine/net/fp-path" }
-fp-transport-anytls = { path = "../engine/transport/fp-transport-anytls" }
+fp-transport-anytls = { path = "../engine/transport/fp-transport-anytls", default-features = false }
 fp-transport = { path = "../engine/transport/fp-transport" }
 fp-transport-tcp-bond = { path = "../engine/transport/fp-transport-tcp-bond" }
-fluxpeer-relay-server = { path = "../relay-server" }
+fluxpeer-relay-server = { path = "../relay-server", default-features = false }
 fluxpeer-sdk = { path = "../sdk/rust" }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "net", "io-util", "time", "signal", "process"] }
 futures = "0.3"

@@ -12,6 +12,12 @@ pub use raw_crypto::RawCryptor;
 mod error;
 pub use error::Error;
 
+pub mod pq_auth;
+pub use pq_auth::{
+    ML_DSA_65_PUBLIC_KEY_LEN, ML_DSA_65_SEED_LEN, ML_DSA_65_SIGNATURE_LEN,
+    PQ_AUTH_ALG_ML_DSA_65, PqAuthProof, PqIdentityKeypair,
+};
+
 pub mod session_context;
 pub use session_context::{
     ApprovedEstablishment, MaterialOrigin, SessionMaterialHandle, SessionSecurityContext,

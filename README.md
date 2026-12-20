@@ -223,23 +223,33 @@ Neither backend changes the global OUTPUT policy or flushes unrelated rules.
 
 ## Post-quantum security
 
-Fluxpeer supports standards-based hybrid post-quantum TLS 1.3 key exchange
-(`X25519MLKEM768`, RFC 10024) via `rustls` and `aws-lc-rs` (enabled with
-`--features tls-hybrid`, keeping default `ring` builds unchanged) for
-`control_tls` and `relay_tls_when_used`, governed by a versioned network
-security policy (`legacy`, `verified-tls13`, `hybrid-preferred`,
-`hybrid-required`) with `ETag`/`If-Match` concurrency control, time-bounded
-`legacy_exceptions`, and 0-RTT early data disabled in all strict modes.
+Fluxpeer provides end-to-end post-quantum security using standard primitives
+(`rustls` + `aws-lc-rs`, RFC 10024 `X25519MLKEM768`, RFC 8446 §7.5 key export,
+and NIST FIPS 204 `ML-DSA-65`) with zero custom cryptography:
 
-Hop-level TLS protection is tracked separately from peer-to-peer WireGuard/Noise
-tunnels. No production hybrid post-quantum peer carrier or post-quantum peer
-identity scheme is currently enabled: `peer_authentication = pq-required` is
-rejected by `control-server` (`422`), and both `peer_confidentiality =
-hybrid-required` and `peer_authentication = pq-required` fail closed on the node
-with zero application bytes sent. See
+- **Control & relay TLS (`control_tls`, `relay_tls_when_used`)**: TLS 1.3
+  `X25519MLKEM768` with 0-RTT and session resumption disabled in strict modes
+  (`verified-tls13`, `hybrid-preferred`, `hybrid-required`), governed by a
+  versioned network security policy (`ETag`/`If-Match` concurrency control and
+  time-bounded `legacy_exceptions`).
+- **End-to-end peer hybrid confidentiality (`peer_confidentiality`)**: Peers
+  run a mutual TLS 1.3 `X25519MLKEM768` carrier directly over TCP or tunneled
+  blindly through a relay (the relay forwards opaque ciphertext only) and inject
+  an RFC 8446 §7.5 exported 32-byte PSK into the Noise IKpsk2 tunnel so UDP
+  direct, TCP direct, and Relay traffic all inherit end-to-end hybrid
+  confidentiality.
+- **Post-quantum device authentication (`peer_authentication`)**: Devices hold
+  NIST FIPS 204 `ML-DSA-65` identities verified during enrollment
+  proof-of-possession and mutual peer attestation; under `pq-required`,
+  classical-only or tampered-signature peers fail closed with zero business
+  bytes sent.
+
+Default server, desktop, and CLI builds enable `tls-hybrid` and `pq-auth`;
+builds with `--no-default-features` retain classical `ring` behavior and fail
+closed (`ProviderUnavailable`) when hybrid TLS is required. See
 [`docs/post-quantum-security.md`](docs/post-quantum-security.md) and
-[`docs/tls-termination.md`](docs/tls-termination.md) for configuration and
-verification details.
+[`docs/tls-termination.md`](docs/tls-termination.md) for details and
+verification commands.
 
 ## Contributing & security
 

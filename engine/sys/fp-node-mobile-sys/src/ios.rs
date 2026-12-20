@@ -163,7 +163,7 @@ mod tests {
     }
 
     #[test]
-    fn abi_v2_capabilities_and_pq_required_synchronous_rejection() {
+    fn abi_v2_capabilities_and_invalid_floor_synchronous_rejection() {
         let _serial = TEST_SERIAL.lock();
         use std::os::fd::AsRawFd;
         // SAFETY: returned strings owned by caller and freed once.
@@ -173,16 +173,21 @@ mod tests {
             fp_mobile_free(caps_ptr);
             assert_eq!(caps_v["code"], 200);
             assert_eq!(caps_v["result"]["abi_version"], 2);
-            assert_eq!(caps_v["result"]["peer_hybrid_carriers"], json!([]));
+            let expected_carriers = fp_transport_anytls::build_capabilities().peer_hybrid_carriers;
+            assert_eq!(caps_v["result"]["peer_hybrid_carriers"], json!(expected_carriers));
+            assert_eq!(
+                caps_v["result"]["pq_auth_algorithms"],
+                json!(fp_crypto::pq_auth::pq_auth_algorithms())
+            );
             assert_eq!(caps_v["result"]["supports_security_events"], true);
 
             let (fd, _peer) = std::os::unix::net::UnixDatagram::pair().unwrap();
-            let bad_cfg = c"{\"local_security_floor\":{\"peer_authentication\":\"pq-required\"}}";
+            let bad_cfg = c"{\"local_security_floor\":{\"peer_authentication\":\"invalid-mode\"}}";
             let res = fp_mobile_start(bad_cfg.as_ptr(), fd.as_raw_fd(), 99, Some(accept));
             let res_v: Value = serde_json::from_str(CStr::from_ptr(res).to_str().unwrap()).unwrap();
             fp_mobile_free(res);
             assert_eq!(res_v["code"], 201);
-            assert!(res_v["message"].as_str().unwrap_or("").contains("pq-required"));
+            assert!(res_v["message"].as_str().unwrap_or("").contains("local_security_floor"));
             // Engine was never started.
             assert!(ENGINE.lock().is_none());
         }

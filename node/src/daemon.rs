@@ -633,7 +633,8 @@ impl Daemon {
             "tls_providers": tls.providers,
             "tls_hybrid_groups": tls.hybrid_groups,
             "tls_hybrid_compiled": tls.tls_hybrid_compiled,
-            "peer_hybrid_carriers": Vec::<String>::new(),
+            "peer_hybrid_carriers": tls.peer_hybrid_carriers,
+            "pq_auth_algorithms": fp_crypto::pq_auth::pq_auth_algorithms(),
             "supported_policy_modes": fp_protocol::security::SUPPORTED_POLICY_MODES,
             "supports_security_floor": true,
         })
@@ -708,7 +709,9 @@ impl Daemon {
                     "error": format!("invalid security_floor: {error}"),
                 }),
             };
-            if floor.peer_authentication == fp_protocol::security::PeerAuthMode::PqRequired {
+            if floor.peer_authentication == fp_protocol::security::PeerAuthMode::PqRequired
+                && !fp_crypto::pq_auth::pq_auth_compiled()
+            {
                 return serde_json::json!({
                     "status": 422,
                     "error": "peer_authentication=pq-required is unsupported in this build",
@@ -1318,11 +1321,17 @@ mod tests {
         let temp = TempDir::new(&["fp0"]);
         let daemon = Daemon::new(temp.path.clone(), String::new());
 
-        // 1. Capabilities report truthful build constants and zero peer hybrid carriers.
+        // 1. Capabilities report truthful build constants and compiled carriers/algorithms.
         let caps = daemon.dispatch(&serde_json::json!({"cmd": "capabilities"})).await;
         assert_eq!(caps["schema_version"], fp_protocol::security::SECURITY_SCHEMA_VERSION);
         assert_eq!(caps["relay_protocol_version"], fp_protocol::RELAY_PROTOCOL_VERSION);
-        assert_eq!(caps["peer_hybrid_carriers"], serde_json::json!([]));
+        let expected_carriers = if cfg!(feature = "tls-hybrid") {
+            serde_json::json!([fp_transport_anytls::PEER_HYBRID_CARRIER_V1])
+        } else {
+            serde_json::json!([])
+        };
+        assert_eq!(caps["peer_hybrid_carriers"], expected_carriers);
+        assert_eq!(caps["pq_auth_algorithms"], serde_json::json!(fp_crypto::pq_auth::pq_auth_algorithms()));
         assert_eq!(caps["supports_security_floor"], true);
         assert!(caps["tls_providers"].as_array().is_some_and(|a| !a.is_empty()));
 
@@ -1334,9 +1343,9 @@ mod tests {
         assert_eq!(initial["configured"], false);
         assert_eq!(initial["security_floor"]["peer_confidentiality"], "legacy");
 
-        // 3. Unsupported pq-required auth rejected with 422 without modifying config.
+        // 3. pq-required auth is accepted when ML-DSA-65 is compiled in, or rejected with 422 otherwise.
         let orig = temp.read("fp0");
-        let rejected = daemon
+        let pq_resp = daemon
             .dispatch(&serde_json::json!({
                 "cmd": "set_security_floor",
                 "iface": "fp0",
@@ -1348,8 +1357,13 @@ mod tests {
                 }
             }))
             .await;
-        assert_eq!(rejected["status"], 422);
-        assert_eq!(temp.read("fp0"), orig);
+        if fp_crypto::pq_auth::pq_auth_compiled() {
+            assert_eq!(pq_resp["ok"], true);
+            assert_eq!(pq_resp["security_floor"]["peer_authentication"], "pq-required");
+        } else {
+            assert_eq!(pq_resp["status"], 422);
+            assert_eq!(temp.read("fp0"), orig);
+        }
 
         // 4. Valid security floor persists and reads back faithfully.
         let saved = daemon

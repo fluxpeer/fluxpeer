@@ -5,17 +5,17 @@ edition = "2024"
 license.workspace = true
 
 [features]
-default = []
-tls-hybrid = ["fluxpeer-relay-server/tls-hybrid", "fluxpeer-node/tls-hybrid"]
+default = ["tls-hybrid"]
+tls-hybrid = ["fluxpeer-control-server/tls-hybrid", "fluxpeer-relay-server/tls-hybrid", "fluxpeer-node/tls-hybrid"]
 
 [[bin]]
 name = "fluxpeer"
 path = "src/main.rs"
 
 [dependencies]
-fluxpeer-control-server = { path = "../control-server" }
-fluxpeer-relay-server = { path = "../relay-server" }
-fluxpeer-node = { path = "../node" }
+fluxpeer-control-server = { path = "../control-server", default-features = false }
+fluxpeer-relay-server = { path = "../relay-server", default-features = false }
+fluxpeer-node = { path = "../node", default-features = false }
 fluxpeer-cli = { path = "../cli" }
 clap = { workspace = true }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }
@@ -31,5 +31,8 @@ hex = { workspace = true }
 tempfile = "3"
 rcgen = { version = "0.14", default-features = false, features = ["ring"] }
 fp-crypto = { path = "../engine/crypto/fp-crypto" }
+fp-crypto-noise = { path = "../engine/crypto/fp-crypto-noise" }
 fp-protocol = { workspace = true }
-fp-transport-anytls = { path = "../engine/transport/fp-transport-anytls" }
+fp-transport = { path = "../engine/transport/fp-transport" }
+fp-transport-anytls = { path = "../engine/transport/fp-transport-anytls", default-features = false }
+fluxpeer-sdk = { path = "../sdk/rust" }

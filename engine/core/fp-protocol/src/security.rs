@@ -434,6 +434,8 @@ pub struct DeviceSecurityCapabilities {
     pub tls_hybrid_groups: Vec<String>,
     #[serde(default)]
     pub peer_hybrid_carriers: Vec<String>,
+    #[serde(default)]
+    pub pq_auth_algorithms: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

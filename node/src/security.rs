@@ -243,14 +243,37 @@ pub fn evaluate_peer_policy(
     has_verified_peer_hybrid_session: bool,
     now_unix: i64,
 ) -> PeerPolicyDecision {
-    let observed_auth = if has_classical_handshake {
+    evaluate_peer_policy_with_auth(
+        policy,
+        local_device_id,
+        peer_pubkey_hex,
+        has_classical_handshake,
+        has_verified_peer_hybrid_session,
+        false,
+        now_unix,
+    )
+}
+
+/// Pure evaluation of effective policy including verified ML-DSA-65 peer authentication.
+pub fn evaluate_peer_policy_with_auth(
+    policy: &EffectiveSecurityPolicy,
+    local_device_id: &str,
+    peer_pubkey_hex: &str,
+    has_classical_handshake: bool,
+    has_verified_peer_hybrid_session: bool,
+    has_verified_pq_auth: bool,
+    now_unix: i64,
+) -> PeerPolicyDecision {
+    let observed_auth = if has_verified_pq_auth {
+        ObservedAuthentication::Pq
+    } else if has_classical_handshake {
         ObservedAuthentication::Classical
     } else {
         ObservedAuthentication::Unknown
     };
 
-    // G3 PQ authentication gate: always fail closed until PQ identity verification is implemented.
-    if policy.peer_authentication == PeerAuthMode::PqRequired {
+    // G3 PQ authentication gate: fail closed unless peer presented a verified ML-DSA-65 proof.
+    if policy.peer_authentication == PeerAuthMode::PqRequired && !has_verified_pq_auth {
         return PeerPolicyDecision {
             block_business_traffic: true,
             confidentiality: PeerConfidentialityStatus {

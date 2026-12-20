@@ -259,6 +259,7 @@ mod controlled_session_tests {
             local_device_id: "dev-a".into(),
             peer_pubkey: b_pub.to_bytes(),
             material: None,
+            pq_auth_proof: None,
             now_unix: 100,
         };
         assert!(matches!(
@@ -273,20 +274,49 @@ mod controlled_session_tests {
             Err(fp_crypto::Error::InvalidKeyMaterial)
         ));
 
-        // 3. PqRequired auth -> UnsupportedPolicy.
+        // 3. PqRequired auth without verified ML-DSA-65 proof -> IdentityUnverified (or ProviderUnavailable if pq-auth disabled).
         let mut pq_pol = strict_policy();
         pq_pol.peer_authentication = PeerAuthMode::PqRequired;
         let ctx_pq = SessionSecurityContext {
-            policy: pq_pol,
+            policy: pq_pol.clone(),
             local_device_id: "dev-a".into(),
             peer_pubkey: b_pub.to_bytes(),
             material: Some(SessionMaterialHandle::new_approved_hybrid([0x5a; 32], 1, 500, 100).unwrap()),
+            pq_auth_proof: None,
             now_unix: 100,
         };
         assert!(matches!(
-            raw.init_handshake_controlled(a_priv, b_pub, ctx_pq),
-            Err(fp_crypto::Error::UnsupportedPolicy)
+            raw.init_handshake_controlled(a_priv.clone(), b_pub, ctx_pq),
+            Err(fp_crypto::Error::IdentityUnverified | fp_crypto::Error::ProviderUnavailable)
         ));
+
+        // 4. PqRequired auth WITH real verified ML-DSA-65 proof bound to b_pub -> succeeds.
+        if fp_crypto::pq_auth::pq_auth_compiled() {
+            let pq_kp = fp_crypto::PqIdentityKeypair::generate().unwrap();
+            let msg = fp_crypto::pq_auth::build_peer_attestation_message(
+                &[0x11; 32],
+                &b_pub.to_bytes(),
+                "dev-b",
+                1,
+            );
+            let sig = pq_kp.sign(&msg).unwrap();
+            let proof = fp_crypto::PqAuthProof::verify_ml_dsa_65(
+                b_pub.to_bytes(),
+                &pq_kp.public_key_bytes(),
+                &msg,
+                &sig,
+            )
+            .unwrap();
+            let ctx_pq_ok = SessionSecurityContext {
+                policy: pq_pol,
+                local_device_id: "dev-a".into(),
+                peer_pubkey: b_pub.to_bytes(),
+                material: Some(SessionMaterialHandle::new_approved_hybrid([0x5a; 32], 1, 500, 100).unwrap()),
+                pq_auth_proof: Some(proof),
+                now_unix: 100,
+            };
+            assert!(raw.init_handshake_controlled(a_priv, b_pub, ctx_pq_ok).is_ok());
+        }
     }
 
     #[test]
@@ -312,6 +342,7 @@ mod controlled_session_tests {
                     local_device_id: "dev-a".into(),
                     peer_pubkey: b_pub.to_bytes(),
                     material: Some(mat_a),
+                    pq_auth_proof: None,
                     now_unix: 100,
                 },
             )
@@ -329,6 +360,7 @@ mod controlled_session_tests {
                     local_device_id: "dev-b".into(),
                     peer_pubkey: [0x99; 32],
                     material: Some(SessionMaterialHandle::new_approved_hybrid([0x7c; 32], 4, 200, 100).unwrap()),
+                    pq_auth_proof: None,
                     now_unix: 100,
                 }
             ),
@@ -347,6 +379,7 @@ mod controlled_session_tests {
                     local_device_id: "dev-b".into(),
                     peer_pubkey: a_pub.to_bytes(),
                     material: Some(mat_b),
+                    pq_auth_proof: None,
                     now_unix: 100,
                 },
             )

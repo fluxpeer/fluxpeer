@@ -1042,12 +1042,16 @@ impl WorkerState {
         let now_unix = crate::status::now_unix() as i64;
         for peer in &self.peers {
             let peer_hex = hex::encode(peer.pubkey);
-            let decision = crate::security::evaluate_peer_policy(
+            let hybrid_active = peer.hybrid_verified
+                && peer.hybrid_expires_at.is_none_or(|exp| now_unix < exp);
+            let pq_auth_active = peer.pq_auth_verified && peer.pq_public_key.is_some();
+            let decision = crate::security::evaluate_peer_policy_with_auth(
                 policy,
                 device_id,
                 &peer_hex,
                 peer.handshaked,
-                false, // No approved peer-to-peer PQ carrier in G1 (ADR-03).
+                hybrid_active,
+                pq_auth_active,
                 now_unix,
             );
             // Tighten blocking barrier BEFORE publishing snapshot or acknowledging.

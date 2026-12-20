@@ -84,6 +84,15 @@ pub(crate) struct Peer {
     /// Shared live counters + status for this peer (read by the status socket /
     /// `fluxpeer show`; the same Arc lives in the [`crate::status::StatusRegistry`]).
     pub(crate) stat: Arc<crate::status::PeerStat>,
+    /// Optional NIST FIPS 204 ML-DSA-65 public key distributed by control-server.
+    pub(crate) pq_public_key: Option<Vec<u8>>,
+    /// True once an E2E hybrid peer carrier (`X25519MLKEM768` + RFC 8446 exporter)
+    /// session has been installed and remains unexpired.
+    pub(crate) hybrid_verified: bool,
+    /// True once this peer's NIST FIPS 204 ML-DSA-65 attestation has been verified.
+    pub(crate) pq_auth_verified: bool,
+    /// Unix timestamp expiry for the active E2E hybrid peer session material.
+    pub(crate) hybrid_expires_at: Option<i64>,
 }
 
 impl Drop for Peer {
@@ -131,6 +140,10 @@ impl Peer {
             rekey_after: None,
             rekey_delay: 5,
             stat,
+            pq_public_key: None,
+            hybrid_verified: false,
+            pq_auth_verified: false,
+            hybrid_expires_at: None,
         }
     }
 

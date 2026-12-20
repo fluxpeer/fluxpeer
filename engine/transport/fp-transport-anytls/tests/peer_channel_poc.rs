@@ -251,6 +251,7 @@ mod hybrid_poc {
                     local_device_id: "peer-a".into(),
                     peer_pubkey: b_pub.to_bytes(),
                     material: Some(mat_a),
+                    pq_auth_proof: None,
                     now_unix,
                 },
             )
@@ -267,6 +268,7 @@ mod hybrid_poc {
                     local_device_id: "peer-b".into(),
                     peer_pubkey: a_pub.to_bytes(),
                     material: Some(mat_b),
+                    pq_auth_proof: None,
                     now_unix,
                 },
             )
@@ -319,6 +321,7 @@ mod hybrid_poc {
                         )
                         .unwrap(),
                     ),
+                    pq_auth_proof: None,
                     now_unix,
                 },
             )
@@ -342,6 +345,7 @@ mod hybrid_poc {
                         )
                         .unwrap(),
                     ),
+                    pq_auth_proof: None,
                     now_unix,
                 },
             )

@@ -78,6 +78,15 @@ pub async fn migrate(pool: &AnyPool) -> Result<(), sqlx::Error> {
     // Per-device auth token (issued at enroll): the only credential gating a device's
     // own config read/endpoint writes, so a device_id alone is no longer authority.
     let _ = sqlx::query("ALTER TABLE device ADD COLUMN auth_token TEXT").execute(pool).await;
+    // Post-quantum device identity columns (NIST FIPS 204 ML-DSA-65).
+    for col in ["pq_auth_alg", "pq_public_key"] {
+        if let Err(error) = sqlx::query(&format!("ALTER TABLE device ADD COLUMN {col} TEXT")).execute(pool).await {
+            let duplicate = error.as_database_error().is_some_and(|e| {
+                e.code().as_deref() == Some("42701") || e.message() == format!("duplicate column name: {col}")
+            });
+            if !duplicate { return Err(error); }
+        }
+    }
     sqlx::query(
         "CREATE TABLE IF NOT EXISTS relay (\
             id TEXT PRIMARY KEY, region TEXT NOT NULL, url TEXT NOT NULL, \
@@ -437,8 +446,8 @@ pub async fn insert_device(pool: impl sqlx::Executor<'_, Database = sqlx::Any>, 
         DeviceStatus::Revoked => "revoked",
     };
     sqlx::query(
-        "INSERT INTO device (id, network_id, name, wg_public_key, address_v4, address_v6, status) \
-         VALUES ($1,$2,$3,$4,$5,$6,$7)",
+        "INSERT INTO device (id, network_id, name, wg_public_key, address_v4, address_v6, status, pq_auth_alg, pq_public_key) \
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
     .bind(&d.id)
     .bind(&d.network_id)
@@ -447,8 +456,26 @@ pub async fn insert_device(pool: impl sqlx::Executor<'_, Database = sqlx::Any>, 
     .bind(&d.address_v4)
     .bind(&d.address_v6)
     .bind(status)
+    .bind(&d.pq_auth_alg)
+    .bind(&d.pq_public_key)
     .execute(pool)
     .await?;
+    Ok(())
+}
+
+/// Update an existing active device's post-quantum public identity (idempotent upgrade).
+pub async fn set_device_pq_identity(
+    pool: impl sqlx::Executor<'_, Database = sqlx::Any>,
+    device_id: &str,
+    pq_auth_alg: &str,
+    pq_public_key: &str,
+) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE device SET pq_auth_alg = $1, pq_public_key = $2 WHERE id = $3")
+        .bind(pq_auth_alg)
+        .bind(pq_public_key)
+        .bind(device_id)
+        .execute(pool)
+        .await?;
     Ok(())
 }
 
@@ -473,7 +500,7 @@ pub async fn get_device_token(pool: &AnyPool, device_id: &str) -> Result<Option<
 
 pub async fn list_devices(pool: impl sqlx::Executor<'_, Database = sqlx::Any>, network_id: &str) -> Result<Vec<Device>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT id, network_id, name, wg_public_key, address_v4, address_v6, status \
+        "SELECT id, network_id, name, wg_public_key, address_v4, address_v6, status, pq_auth_alg, pq_public_key \
          FROM device WHERE network_id = $1 ORDER BY id",
     )
     .bind(network_id)
@@ -493,6 +520,8 @@ pub async fn list_devices(pool: impl sqlx::Executor<'_, Database = sqlx::Any>, n
             } else {
                 DeviceStatus::Revoked
             },
+            pq_auth_alg: r.get::<Option<String>, _>("pq_auth_alg"),
+            pq_public_key: r.get::<Option<String>, _>("pq_public_key"),
         })
         .collect())
 }
@@ -515,7 +544,7 @@ pub async fn list_networks(pool: &AnyPool) -> Result<Vec<Network>, sqlx::Error> 
 
 pub async fn get_device(pool: impl sqlx::Executor<'_, Database = sqlx::Any>, id: &str) -> Result<Option<Device>, sqlx::Error> {
     let row = sqlx::query(
-        "SELECT id, network_id, name, wg_public_key, address_v4, address_v6, status FROM device WHERE id = $1",
+        "SELECT id, network_id, name, wg_public_key, address_v4, address_v6, status, pq_auth_alg, pq_public_key FROM device WHERE id = $1",
     )
     .bind(id)
     .fetch_optional(pool)
@@ -532,6 +561,8 @@ pub async fn get_device(pool: impl sqlx::Executor<'_, Database = sqlx::Any>, id:
         } else {
             DeviceStatus::Revoked
         },
+        pq_auth_alg: r.get::<Option<String>, _>("pq_auth_alg"),
+        pq_public_key: r.get::<Option<String>, _>("pq_public_key"),
     }))
 }
 
@@ -672,6 +703,8 @@ mod test {
             address_v4: Some("100.72.16.100".into()),
             address_v6: Some("fd72:15ab:0:1::64".into()),
             status: DeviceStatus::Active,
+            pq_auth_alg: None,
+            pq_public_key: None,
         };
         insert_device(&pool, &dev).await.unwrap();
         let devs = list_devices(&pool, "net-1").await.unwrap();

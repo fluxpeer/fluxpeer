@@ -46,4 +46,6 @@ pub enum Error {
     InvalidKeyMaterial,
     #[error("SessionExpired")]
     SessionExpired,
+    #[error("IdentityUnverified")]
+    IdentityUnverified,
 }

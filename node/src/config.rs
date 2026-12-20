@@ -8,6 +8,9 @@ use fp_crypto::x25519::{PublicKey, StaticSecret};
 pub(crate) struct Config {
     /// 64-hex (32-byte) x25519 private key (its public key is enrolled at the server).
     pub(crate) private_key: String,
+    /// Optional 64-hex (32-byte) NIST FIPS 204 ML-DSA-65 private seed for PQ device identity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) pq_private_seed: Option<String>,
     /// This node's device id at the control-server (from enrollment).
     pub(crate) device_id: String,
     /// Control-server base URL, e.g. `http://192.168.31.136:8090`.
@@ -135,6 +138,20 @@ where
 }
 
 impl Config {
+    /// Load and validate the optional NIST FIPS 204 ML-DSA-65 device identity seed.
+    pub(crate) fn load_pq_identity(&self) -> std::io::Result<Option<fp_crypto::PqIdentityKeypair>> {
+        let Some(seed_hex) = self.pq_private_seed.as_deref().filter(|s| !s.trim().is_empty()) else {
+            return Ok(None);
+        };
+        let bytes: [u8; fp_crypto::ML_DSA_65_SEED_LEN] = hex::decode(seed_hex)
+            .ok()
+            .and_then(|v| v.try_into().ok())
+            .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::InvalidData, "pq_private_seed must be 32-byte hex"))?;
+        let kp = fp_crypto::PqIdentityKeypair::from_seed(bytes)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid ML-DSA-65 seed: {e}")))?;
+        Ok(Some(kp))
+    }
+
     /// Whether THIS device runs forwarding/NAT as an exit right now, given the
     /// control-plane's `self_exit` (this device has an approved default route).
     /// Precedence (AD-1): `exit_veto` > `exit_node` (force on/off) > `self_exit`.

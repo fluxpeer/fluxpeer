@@ -61,6 +61,7 @@ use config::Config;
 use control::{fetch_relays, resolve_from_control, stun_query};
 use peer::{Peer, send_to_peer};
 use relay::{RelayIn, RelayOut, RelayTarget, relay_supervisor_with_roam};
+pub use control::build_control_tls_client_config;
 pub use relay::{build_relay_tls_profile, probe_anytls_relay};
 use tcp_direct::{TcpConn, TcpIn, tcp_direct_manager};
 use util::{hex32, le_u32, local_ipv4_toward, netmask_v4, url_host};
@@ -1366,6 +1367,10 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
     let mut fd_guard = cfg.tun_fd.map(|fd| InjectedFdGuard(Some(fd)));
     let own_priv = StaticSecret::from(hex32(&cfg.private_key)?);
     let own_pub = PublicKey::from(&own_priv);
+    let _own_pq = cfg.load_pq_identity()?;
+    if _own_pq.is_some() {
+        tracing::info!("loaded ML-DSA-65 post-quantum device identity");
+    }
 
     let shutdown: Shutdown = Arc::new(parking_lot::Mutex::new(false));
     #[cfg(any(unix, windows))]
@@ -1694,6 +1699,7 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
         status_reg.write().insert(pi.pubkey, stat.clone());
         allowed = allowed.with_peer(pi.pubkey, wid, &pi.allowed_ips);
         let mut peer = Peer::fresh(pi.pubkey, pi.candidates, cfg.force_relay, stat, &own_priv);
+        peer.pq_public_key = pi.pq_public_key;
         peer.disco_routes = disco_routes.clone();
         if !cfg.force_relay && let Some(ping) = peer.disco_ping(own_pub.as_bytes()) {
             for c in &peer.candidates {
@@ -2676,7 +2682,7 @@ mod exit_contract_tests {
         control::PeerInfo {
             pubkey: [id; 32], candidates: vec![endpoint.parse().unwrap()],
             allowed_ips: prefixes.iter().map(|s| s.to_string()).collect(),
-            overlay: None, exit: true,
+            overlay: None, exit: true, pq_public_key: None,
         }
     }
 

@@ -104,7 +104,7 @@ impl Backoff {
 mod tests {
     use super::*;
     fn peer(id: u8, prefixes: &[&str]) -> PeerInfo {
-        PeerInfo { pubkey: [id; 32], candidates: vec![], allowed_ips: prefixes.iter().map(|s| s.to_string()).collect(), overlay: None, exit: true }
+        PeerInfo { pubkey: [id; 32], candidates: vec![], allowed_ips: prefixes.iter().map(|s| s.to_string()).collect(), overlay: None, exit: true, pq_public_key: None }
     }
     #[test]
     fn stable_overlay_ignores_peer_churn_but_tracks_subnets_and_actual_exit() {

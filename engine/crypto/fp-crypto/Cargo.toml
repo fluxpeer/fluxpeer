@@ -4,6 +4,10 @@ version = "1.0.3"
 edition = "2024"
 license.workspace = true
 
+[features]
+default = ["pq-auth"]
+pq-auth = ["dep:aws-lc-rs"]
+
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
@@ -11,6 +15,7 @@ thiserror = { workspace = true }
 x25519-dalek = { workspace = true }
 fp-protocol = { workspace = true }
 zeroize = "1"
+aws-lc-rs = { version = "1", optional = true }
 
 [dev-dependencies]
 rand_core = { workspace = true }

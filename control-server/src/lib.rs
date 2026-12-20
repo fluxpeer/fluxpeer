@@ -61,6 +61,7 @@ struct VersionInfo {
     min_supported_server_protocol_version: u32,
     security_schema_versions: &'static [u32],
     supported_policy_modes: &'static [&'static str],
+    supported_pq_auth_algorithms: Vec<&'static str>,
 }
 
 async fn health() -> Json<Health> {
@@ -77,6 +78,7 @@ async fn version() -> Json<VersionInfo> {
         min_supported_server_protocol_version: MIN_SUPPORTED_SERVER_PROTOCOL_VERSION,
         security_schema_versions: fp_protocol::security::SUPPORTED_SECURITY_SCHEMA_VERSIONS,
         supported_policy_modes: fp_protocol::security::SUPPORTED_POLICY_MODES,
+        supported_pq_auth_algorithms: fp_crypto::pq_auth::pq_auth_algorithms(),
     })
 }
 
@@ -121,6 +123,16 @@ struct EnrollReq {
     challenge_id: Option<String>,
     #[serde(default)]
     proof: Option<String>,
+    /// Optional NIST FIPS 204 post-quantum device identity algorithm (`"ML-DSA-65"`).
+    #[serde(default)]
+    pq_auth_alg: Option<String>,
+    /// Optional hex-encoded ML-DSA-65 public key (1952 bytes).
+    #[serde(default)]
+    pq_public_key: Option<String>,
+    /// Optional hex-encoded ML-DSA-65 proof-of-possession signature (3309 bytes) over
+    /// `build_enroll_pop_message(challenge_id, name, x25519_pubkey, ml_dsa_65_pubkey)`.
+    #[serde(default)]
+    pq_proof: Option<String>,
 }
 
 /// Round 1 of enroll proof-of-possession: client presents the wg public key it
@@ -620,7 +632,9 @@ async fn sql_enroll(
     State(s): State<Arc<SqlStore>>,
     Json(req): Json<EnrollReq>,
 ) -> Result<(StatusCode, Json<EnrollResponse>), StatusCode> {
-    if fluxpeer_sdk::key::decode(&req.wg_public_key).is_none() { return Err(StatusCode::BAD_REQUEST); }
+    let Some(claimed_x25519) = fluxpeer_sdk::key::decode(&req.wg_public_key) else {
+        return Err(StatusCode::BAD_REQUEST);
+    };
     // Proof-of-possession is mandatory (audit #11): without it a caller could enroll
     // a wg public key it doesn't own. Verify before allocating any IPAM / token.
     let (Some(cid), Some(proof)) = (req.challenge_id.as_deref(), req.proof.as_deref()) else {
@@ -629,10 +643,45 @@ async fn sql_enroll(
     if !pop::verify(cid, &req.wg_public_key, proof) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    s.enroll(&req.invite_code, &req.name, &req.wg_public_key, now_unix())
-        .await
-        .map(|(device, auth_token)| (StatusCode::CREATED, Json(EnrollResponse { device, auth_token })))
-        .map_err(sql_status)
+
+    // Optional (or mandatory under `pq-required`) ML-DSA-65 proof-of-possession.
+    let any_pq = req.pq_auth_alg.is_some() || req.pq_public_key.is_some() || req.pq_proof.is_some();
+    let (verified_alg, verified_pq_pub_hex) = if any_pq {
+        let alg = req.pq_auth_alg.as_deref().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        if alg != fp_crypto::PQ_AUTH_ALG_ML_DSA_65 {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let pq_pub_hex = req.pq_public_key.as_deref().ok_or(StatusCode::UNPROCESSABLE_ENTITY)?;
+        let pq_sig_hex = req.pq_proof.as_deref().ok_or(StatusCode::UNAUTHORIZED)?;
+        let pq_pub_bytes = hex::decode(pq_pub_hex).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let pq_sig_bytes = hex::decode(pq_sig_hex).map_err(|_| StatusCode::UNAUTHORIZED)?;
+        if pq_pub_bytes.len() != fp_crypto::ML_DSA_65_PUBLIC_KEY_LEN {
+            return Err(StatusCode::UNPROCESSABLE_ENTITY);
+        }
+        let msg = fp_crypto::pq_auth::build_enroll_pop_message(
+            cid,
+            &req.name,
+            &claimed_x25519,
+            &pq_pub_bytes,
+        );
+        fp_crypto::pq_auth::verify_ml_dsa_65(&pq_pub_bytes, &msg, &pq_sig_bytes)
+            .map_err(|_| StatusCode::UNAUTHORIZED)?;
+        (Some(alg), Some(hex::encode(&pq_pub_bytes)))
+    } else {
+        (None, None)
+    };
+
+    s.enroll_with_pq(
+        &req.invite_code,
+        &req.name,
+        &req.wg_public_key,
+        verified_alg,
+        verified_pq_pub_hex.as_deref(),
+        now_unix(),
+    )
+    .await
+    .map(|(device, auth_token)| (StatusCode::CREATED, Json(EnrollResponse { device, auth_token })))
+    .map_err(sql_status)
 }
 
 /// Extract a `Authorization: Bearer <token>` value.
@@ -1464,9 +1513,81 @@ pub async fn serve_from_env() -> Result<(), Box<dyn std::error::Error>> {
     let store = std::sync::Arc::new(crate::sql_store::SqlStore::connect(&url).await?);
     crate::auth::ensure_default_admin(&store).await;
     let listener = tokio::net::TcpListener::bind(addr).await?;
-    tracing::info!("fluxpeer control-server listening on {addr}");
-    axum::serve(listener, crate::sql_router(store)).await?;
+    let app = crate::sql_router(store);
+    if let Some(acceptor) = build_env_control_tls_acceptor()? {
+        tracing::info!("fluxpeer control-server (HTTPS/TLS) listening on {addr}");
+        serve_router_with_tls(listener, app, acceptor).await?;
+    } else {
+        tracing::info!("fluxpeer control-server listening on {addr}");
+        axum::serve(listener, app).await?;
+    }
     Ok(())
+}
+
+fn parse_control_tls_mode(raw: &str) -> Result<fp_protocol::security::TlsLinkMode, std::io::Error> {
+    match raw.trim() {
+        "legacy" => Ok(fp_protocol::security::TlsLinkMode::Legacy),
+        "verified-tls13" => Ok(fp_protocol::security::TlsLinkMode::VerifiedTls13),
+        "hybrid-preferred" => Ok(fp_protocol::security::TlsLinkMode::HybridPreferred),
+        "hybrid-required" => Ok(fp_protocol::security::TlsLinkMode::HybridRequired),
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid FLUXPEER_CONTROL_TLS_MODE: {other:?}"),
+        )),
+    }
+}
+
+fn build_env_control_tls_acceptor() -> Result<Option<tokio_rustls::TlsAcceptor>, Box<dyn std::error::Error>> {
+    let cert_path = std::env::var("FLUXPEER_CONTROL_TLS_CERT").ok().filter(|s| !s.trim().is_empty());
+    let key_path = std::env::var("FLUXPEER_CONTROL_TLS_KEY").ok().filter(|s| !s.trim().is_empty());
+    let (Some(cert_path), Some(key_path)) = (cert_path, key_path) else {
+        return Ok(None);
+    };
+    let mode = match std::env::var("FLUXPEER_CONTROL_TLS_MODE").ok().filter(|s| !s.trim().is_empty()) {
+        Some(raw) => parse_control_tls_mode(&raw)?,
+        None => fp_protocol::security::TlsLinkMode::HybridPreferred,
+    };
+    let server_name = std::env::var("FLUXPEER_CONTROL_TLS_SERVER_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| "localhost".to_string());
+    let (certs, key) = fp_transport_anytls::load_cert_and_key_from_files(&cert_path, &key_path)?;
+    let profile = fp_transport_anytls::TlsProfile::strict(
+        fp_transport_anytls::TlsPurpose::ControlPlane,
+        mode,
+        server_name,
+        fp_transport_anytls::TlsTrustRoots::MozillaWebpki,
+        1,
+    );
+    let tls_cfg = profile.build_server_config(certs, key)?;
+    Ok(Some(tokio_rustls::TlsAcceptor::from(tls_cfg)))
+}
+
+async fn serve_router_with_tls(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    acceptor: tokio_rustls::TlsAcceptor,
+) -> std::io::Result<()> {
+    use hyper_util::rt::TokioIo;
+    use hyper_util::service::TowerToHyperService;
+    use tower::ServiceExt;
+
+    loop {
+        let (tcp, _peer) = listener.accept().await?;
+        let acceptor = acceptor.clone();
+        let app = app.clone();
+        tokio::spawn(async move {
+            let Ok(tls) = acceptor.accept(tcp).await else { return };
+            let io = TokioIo::new(tls);
+            let svc = TowerToHyperService::new(app.map_request(|req: hyper::Request<hyper::body::Incoming>| {
+                req.map(axum::body::Body::new)
+            }));
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(io, svc)
+                .with_upgrades()
+                .await;
+        });
+    }
 }
 
 fn storage_kind(url: &str) -> &'static str {

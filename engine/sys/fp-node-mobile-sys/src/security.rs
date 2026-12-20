@@ -29,7 +29,8 @@ pub fn capabilities_json() -> Value {
         "tls_providers": tls.providers,
         "tls_hybrid_groups": tls.hybrid_groups,
         "tls_hybrid_compiled": tls.tls_hybrid_compiled,
-        "peer_hybrid_carriers": Vec::<String>::new(),
+        "peer_hybrid_carriers": tls.peer_hybrid_carriers,
+        "pq_auth_algorithms": fp_crypto::pq_auth::pq_auth_algorithms(),
         "supported_policy_modes": SUPPORTED_POLICY_MODES,
         "supports_security_events": true,
     })
@@ -51,7 +52,9 @@ pub fn validate_mobile_start_config(config_json: &str) -> io::Result<MobileStart
         Some(v) => serde_json::from_value::<LocalSecurityFloor>(v.clone())
             .map_err(|e| io::Error::other(format!("invalid local_security_floor: {e}")))?,
     };
-    if local_security_floor.peer_authentication == PeerAuthMode::PqRequired {
+    if local_security_floor.peer_authentication == PeerAuthMode::PqRequired
+        && !fp_crypto::pq_auth::pq_auth_compiled()
+    {
         return Err(io::Error::other(
             "peer_authentication=pq-required is unsupported in this build",
         ));
@@ -149,18 +152,20 @@ mod tests {
     use super::*;
 
     #[test]
-    fn capabilities_reports_honest_abi_v2_and_zero_peer_carriers() {
+    fn capabilities_reports_honest_abi_v2_and_compiled_carriers() {
         let caps = capabilities_json();
         assert_eq!(caps["abi_version"], 2);
         assert_eq!(caps["schema_version"], SECURITY_SCHEMA_VERSION);
         assert_eq!(caps["relay_protocol_version"], fp_protocol::RELAY_PROTOCOL_VERSION);
-        assert_eq!(caps["peer_hybrid_carriers"], json!([]));
+        let expected_carriers = fp_transport_anytls::build_capabilities().peer_hybrid_carriers;
+        assert_eq!(caps["peer_hybrid_carriers"], json!(expected_carriers));
+        assert_eq!(caps["pq_auth_algorithms"], json!(fp_crypto::pq_auth::pq_auth_algorithms()));
         assert_eq!(caps["supports_security_events"], true);
         assert!(caps["tls_providers"].as_array().is_some_and(|a| !a.is_empty()));
     }
 
     #[test]
-    fn start_config_validation_rejects_pq_required_and_bad_types() {
+    fn start_config_validation_gates_pq_required_on_build_and_rejects_bad_types() {
         let ok = validate_mobile_start_config(r#"{"tun_name":"utun0"}"#).unwrap();
         assert!(!ok.emit_security_events);
 
@@ -170,10 +175,14 @@ mod tests {
         .unwrap();
         assert!(opt_in.emit_security_events);
 
-        assert!(validate_mobile_start_config(
-            r#"{"local_security_floor":{"peer_authentication":"pq-required"}}"#
-        )
-        .is_err());
+        let pq_res = validate_mobile_start_config(
+            r#"{"local_security_floor":{"peer_authentication":"pq-required"}}"#,
+        );
+        if fp_crypto::pq_auth::pq_auth_compiled() {
+            assert!(pq_res.is_ok());
+        } else {
+            assert!(pq_res.is_err());
+        }
         assert!(validate_mobile_start_config(r#"{"emit_security_events":"yes"}"#).is_err());
         assert!(validate_mobile_start_config("[]").is_err());
     }

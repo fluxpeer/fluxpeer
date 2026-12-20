@@ -5,7 +5,7 @@ edition = "2024"
 license.workspace = true
 
 [features]
-default = []
+default = ["tls-hybrid"]
 tls-hybrid = ["fp-transport-anytls/tls-hybrid"]
 
 [[bin]]
@@ -28,7 +28,7 @@ parking_lot = "0.12"
 tokio = { workspace = true, features = ["sync", "net", "rt-multi-thread", "macros", "io-util", "time"] }
 tracing = { workspace = true }
 tracing-subscriber = { workspace = true }
-fp-transport-anytls = { path = "../engine/transport/fp-transport-anytls" }
+fp-transport-anytls = { path = "../engine/transport/fp-transport-anytls", default-features = false }
 fp-transport = { path = "../engine/transport/fp-transport" }
 fp-transport-tcp-bond = { path = "../engine/transport/fp-transport-tcp-bond" }
 fp-disco = { path = "../engine/net/fp-disco" }

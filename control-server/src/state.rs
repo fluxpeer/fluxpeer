@@ -181,6 +181,8 @@ impl Store {
             address_v4: Some(v4.to_string()),
             address_v6: Some(v6.to_string()),
             status: DeviceStatus::Active,
+            pq_auth_alg: None,
+            pq_public_key: None,
         };
         if let Some(inv) = g.invites.get_mut(invite_code) {
             inv.uses += 1;
@@ -231,6 +233,8 @@ impl Store {
                 address_v4: d.address_v4.clone(),
                 address_v6: d.address_v6.clone(),
                 status: DeviceStatus::Active,
+                pq_auth_alg: None,
+                pq_public_key: None,
             };
             if !d.endpoints.is_empty() {
                 g.endpoints.insert(device.id.clone(), d.endpoints.clone());
@@ -458,6 +462,8 @@ impl Store {
                     allowed_ips,
                     endpoints: g.endpoints.get(&d.id).cloned().unwrap_or_default(),
                     exit,
+                    pq_auth_alg: d.pq_auth_alg.clone(),
+                    pq_public_key: d.pq_public_key.clone(),
                 }
             })
             .collect();
