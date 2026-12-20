@@ -63,7 +63,7 @@ pub enum TlsProviderKind {
 }
 
 /// Trust root configuration bound to one immutable `TlsProfile`.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TlsTrustRoots {
     /// Mozilla root CA store (`webpki-roots`).
     MozillaWebpki,
@@ -103,7 +103,7 @@ impl TlsProfileError {
 
 /// Immutable per-connection TLS configuration (ADR-02).
 /// Never holds private keys, session tickets, or exported TLS secrets.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlsProfile {
     pub purpose: TlsPurpose,
     pub policy: TlsLinkMode,

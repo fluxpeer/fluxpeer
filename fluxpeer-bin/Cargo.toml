@@ -4,6 +4,10 @@ version = "0.9.0-beta.3"
 edition = "2024"
 license.workspace = true
 
+[features]
+default = []
+tls-hybrid = ["fluxpeer-relay-server/tls-hybrid", "fluxpeer-node/tls-hybrid"]
+
 [[bin]]
 name = "fluxpeer"
 path = "src/main.rs"
@@ -25,3 +29,7 @@ hex = { workspace = true }
 
 [dev-dependencies]
 tempfile = "3"
+rcgen = { version = "0.14", default-features = false, features = ["ring"] }
+fp-crypto = { path = "../engine/crypto/fp-crypto" }
+fp-protocol = { workspace = true }
+fp-transport-anytls = { path = "../engine/transport/fp-transport-anytls" }

@@ -93,12 +93,11 @@ pub fn create_server_config_from_files<P: AsRef<Path>>(cert_path: P, key_path: P
     create_server_config_from_files_with_provider(cert_path, key_path, default_crypto_provider())
 }
 
-/// Create a server TLS config by loading certificate/private key from disk (PEM) with an explicit crypto provider.
-pub fn create_server_config_from_files_with_provider<P: AsRef<Path>>(
+/// Load PEM-encoded certificate chain and private key from disk.
+pub fn load_cert_and_key_from_files<P: AsRef<Path>>(
     cert_path: P,
     key_path: P,
-    provider: Arc<CryptoProvider>,
-) -> Result<Arc<ServerConfig>> {
+) -> Result<(Vec<CertificateDer<'static>>, PrivateKeyDer<'static>)> {
     let certs = CertificateDer::pem_file_iter(&cert_path)
         .map_err(|e| AnyTlsError::Tls(format!("failed to read certificate {:?}: {e}", cert_path.as_ref())))?
         .collect::<std::result::Result<Vec<_>, _>>()
@@ -113,6 +112,17 @@ pub fn create_server_config_from_files_with_provider<P: AsRef<Path>>(
     let key = PrivateKeyDer::from_pem_file(&key_path).map_err(|e| {
         AnyTlsError::Tls(format!("failed to parse private key {:?}: {e}", key_path.as_ref()))
     })?;
+
+    Ok((certs, key))
+}
+
+/// Create a server TLS config by loading certificate/private key from disk (PEM) with an explicit crypto provider.
+pub fn create_server_config_from_files_with_provider<P: AsRef<Path>>(
+    cert_path: P,
+    key_path: P,
+    provider: Arc<CryptoProvider>,
+) -> Result<Arc<ServerConfig>> {
+    let (certs, key) = load_cert_and_key_from_files(cert_path, key_path)?;
 
     let config = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()?

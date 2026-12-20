@@ -269,6 +269,52 @@ pub(crate) struct RelayTarget {
     pub(crate) bond_links: Option<usize>,
     pub(crate) node_id: String,
     pub(crate) public_key: Option<[u8; 32]>,
+    /// Optional immutable TLS profile enforced when dialing AnyTLS relays.
+    /// `None` preserves legacy AnyTLS behavior; `Some(...)` enforces TLS 1.3 /
+    /// certificate verification / `X25519MLKEM768` with 0-RTT disabled.
+    pub(crate) tls_profile: Option<fp_transport_anytls::TlsProfile>,
+}
+
+/// Build the per-target AnyTLS `TlsProfile` for a `TlsLinkMode`.
+/// Returns `None` for `Legacy` so existing deployments keep legacy behavior.
+pub fn build_relay_tls_profile(
+    mode: fp_protocol::security::TlsLinkMode,
+    server_name: &str,
+    trust_roots: fp_transport_anytls::TlsTrustRoots,
+    config_generation: u64,
+) -> Option<fp_transport_anytls::TlsProfile> {
+    if mode == fp_protocol::security::TlsLinkMode::Legacy {
+        return None;
+    }
+    Some(fp_transport_anytls::TlsProfile::strict(
+        fp_transport_anytls::TlsPurpose::AnyTlsRelay,
+        mode,
+        server_name,
+        trust_roots,
+        config_generation,
+    ))
+}
+
+/// Dial an AnyTLS relay target once through `dial_relay` and verify the full
+/// TLS + AnyTLS + Relay Protocol v2 Noise IK handshake completes.
+pub async fn probe_anytls_relay(
+    addr: SocketAddr,
+    node_id: &str,
+    relay_pubkey: [u8; 32],
+    own_priv: &StaticSecret,
+    tls_profile: Option<fp_transport_anytls::TlsProfile>,
+) -> std::io::Result<()> {
+    let target = RelayTarget {
+        addr,
+        anytls: true,
+        bond: false,
+        bond_links: Some(1),
+        node_id: node_id.to_string(),
+        public_key: Some(relay_pubkey),
+        tls_profile,
+    };
+    let (_rx, _tx) = dial_relay(&target, own_priv).await?;
+    Ok(())
 }
 
 /// Dial one relay (AnyTLS/443 or plain TCP) and run the framing handshake, with a
@@ -289,20 +335,27 @@ pub(crate) async fn dial_relay(t: &RelayTarget, own_priv: &StaticSecret) -> std:
     let connect = async {
         if t.anytls {
             // AnyTLS/443 over the bonded connector: N TLS yamux links aggregated
-            // into one message-oriented transport. The node_id seeds the shared
-            // AnyTLS password (process-global, read by `AnytlsConnector::connect`).
+            // into one message-oriented transport with immutable per-dial config.
             let mut acfg = fp_transport_anytls::AnytlsConfig::with_node_id(&t.node_id);
             if let Some(n) = t.bond_links {
                 acfg.bond_connections = n;
             }
-            fp_transport_anytls::set_anytls_config(acfg);
+            if let Some(profile) = &t.tls_profile {
+                acfg.server_name = profile.server_name.clone();
+                acfg.insecure_skip_verify = !profile.verifies_certificates();
+            }
             let (sender, receiver) =
-                fp_transport_anytls::AnytlsConnector::connect_authenticated(fp_transport::Config {
-                    endpoint: t.addr.ip(),
-                    port: t.addr.port(),
-                    timeout: Duration::from_secs(10),
-                    tls: None,
-                }, Some(auth.clone()))
+                fp_transport_anytls::AnytlsConnector::connect_with_config(
+                    fp_transport::Config {
+                        endpoint: t.addr.ip(),
+                        port: t.addr.port(),
+                        timeout: Duration::from_secs(10),
+                        tls: None,
+                    },
+                    acfg,
+                    t.tls_profile.clone(),
+                    Some(auth.clone()),
+                )
                 .await
                 .map_err(transport_error)?;
             connect_relay_bonded(sender, receiver, own_pub).await
@@ -511,7 +564,7 @@ mod tests {
         let supervisor = tokio::spawn(relay_supervisor(updates, StaticSecret::from([1; 32]), outgoing, incoming, None));
         tokio::task::yield_now().await;
         assert!(!supervisor.is_finished());
-        targets.send_replace(vec![RelayTarget { addr, anytls: false, bond: false, bond_links: None, node_id: "edge".into(), public_key: Some(PublicKey::from(&StaticSecret::from([123; 32])).to_bytes()) }]);
+        targets.send_replace(vec![RelayTarget { addr, anytls: false, bond: false, bond_links: None, node_id: "edge".into(), public_key: Some(PublicKey::from(&StaticSecret::from([123; 32])).to_bytes()), tls_profile: None }]);
         let received = tokio::time::timeout(Duration::from_secs(2), app_in.recv()).await.unwrap().unwrap();
         assert_eq!(received, ([3; 32], b"recovered".to_vec()));
         drop(app_out); drop(app_in);
@@ -535,6 +588,7 @@ mod tests {
         let (_targets, updates) = tokio::sync::watch::channel(vec![RelayTarget {
             addr, anytls: false, bond: false, bond_links: None, node_id: "fixture".into(),
             public_key: Some(PublicKey::from(&StaticSecret::from([124;32])).to_bytes()),
+            tls_profile: None,
         }]);
         let (_app_out, outgoing) = mpsc::channel(8);
         let (incoming, app_in) = mpsc::channel(8);
@@ -603,6 +657,7 @@ mod tests {
             bond_links: None,
             node_id: "edge".into(),
             public_key: Some(PublicKey::from(&StaticSecret::from([123; 32])).to_bytes()),
+            tls_profile: None,
         }]);
         let (roam_tx, roam_rx) = tokio::sync::watch::channel(0u64);
         let (app_out, outgoing) = mpsc::channel(8);
@@ -655,6 +710,7 @@ mod tests {
             bond_links: None,
             node_id: "stress".into(),
             public_key: Some(relay_pub),
+            tls_profile: None,
         };
         let (_a_tgt, a_updates) = tokio::sync::watch::channel(vec![target.clone()]);
         let (_b_tgt, b_updates) = tokio::sync::watch::channel(vec![target]);

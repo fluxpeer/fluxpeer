@@ -272,6 +272,29 @@ async fn security_policy_etag_concurrency_watch_and_settings_isolation() {
         assert_eq!(resp.status(), StatusCode::NO_CONTENT);
     }
     assert_eq!(store.device_config(&dev1_id).await.unwrap().config_epoch, epoch_pre_ack);
+
+    // 8. Unsupported peer_authentication=pq-required must fail closed with HTTP 422
+    //    without advancing policy_revision or config_epoch.
+    let mut pq_auth_pol = pol_after_settings.clone();
+    pq_auth_pol.peer_authentication = fp_protocol::security::PeerAuthMode::PqRequired;
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!("/api/v1/networks/{net_id}/security-policy"))
+                .header("authorization", format!("Bearer {admin}"))
+                .header("if-match", "\"rev-1\"")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&pq_auth_pol).unwrap()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    let (rev_after_pq_reject, _) = store.get_security_policy(&net_id).await.unwrap();
+    assert_eq!(rev_after_pq_reject, 1);
+    assert_eq!(store.device_config(&dev1_id).await.unwrap().config_epoch, epoch_pre_ack);
 }
 
 #[tokio::test]

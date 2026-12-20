@@ -4,6 +4,10 @@ version = "0.9.0-beta.3"
 edition = "2024"
 license.workspace = true
 
+[features]
+default = []
+tls-hybrid = ["fp-transport-anytls/tls-hybrid"]
+
 [[bin]]
 name = "relay-server"
 path = "src/main.rs"

@@ -124,6 +124,7 @@ pub(crate) struct RelayDir {
     pub(crate) addresses: Vec<SocketAddr>,
     pub(crate) anytls: bool,
     pub(crate) node_id: String,
+    pub(crate) server_name: Option<String>,
     pub(crate) stun: Option<SocketAddr>,
 }
 
@@ -223,7 +224,28 @@ where F: Fn(String) -> Fut + Sync, Fut: std::future::Future<Output = std::io::Re
         Some(serde_json::Value::String(key)) => Some(crate::util::hex32(key)?),
         _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid relay public_key")),
     };
-    Ok(Some(RelayDir { public_key, addresses, anytls: entry["anytls"].as_bool().unwrap_or(false), node_id: node_id.to_owned(), stun }))
+    let server_name = endpoint_server_name(url);
+    Ok(Some(RelayDir {
+        public_key,
+        addresses,
+        anytls: entry["anytls"].as_bool().unwrap_or(false),
+        node_id: node_id.to_owned(),
+        server_name,
+        stun,
+    }))
+}
+
+pub(crate) fn endpoint_server_name(endpoint: &str) -> Option<String> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let host = rest.split(']').next()?.trim();
+        return (!host.is_empty()).then(|| host.to_string());
+    }
+    let host = trimmed.rsplit_once(':').map_or(trimmed, |(h, _)| h).trim();
+    (!host.is_empty()).then(|| host.to_string())
 }
 
 #[derive(Debug)]

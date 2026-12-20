@@ -24,6 +24,40 @@ pub fn get_config_cloned() -> AnytlsConfig {
         .unwrap_or_default()
 }
 
+/// Build a TLS server config + password hash from an `AnytlsConfig` and optional `TlsProfile`.
+pub fn build_server_tls_with_profile(
+    anytls_cfg: &AnytlsConfig,
+    tls_profile: Option<&crate::tls_profile::TlsProfile>,
+) -> Result<(Arc<tokio_rustls::TlsAcceptor>, [u8; 32]), fp_transport::Error> {
+    let tls_config = match tls_profile {
+        Some(profile) => {
+            let (certs, key) = if let (Some(cert), Some(key)) = (&anytls_cfg.cert_path, &anytls_cfg.key_path) {
+                crate::anytls_util::tls::load_cert_and_key_from_files(cert, key)
+                    .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS config: {e}")))?
+            } else {
+                let (cert, key) = crate::anytls_util::generate_key_pair_with_name(Some(&profile.server_name))
+                    .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS config: {e}")))?;
+                (vec![cert], key)
+            };
+            profile
+                .build_server_config(certs, key)
+                .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS profile: {e}")))?
+        }
+        None => {
+            if let (Some(cert), Some(key)) = (&anytls_cfg.cert_path, &anytls_cfg.key_path) {
+                crate::anytls_util::create_server_config_from_files(cert, key)
+                    .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS config: {e}")))?
+            } else {
+                crate::anytls_util::create_server_config()
+                    .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS config: {e}")))?
+            }
+        }
+    };
+    let tls_acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(tls_config));
+    let password_hash = hash_password(&anytls_cfg.password);
+    Ok((tls_acceptor, password_hash))
+}
+
 /// Build a TLS server config + password hash from an `AnytlsConfig`.
 ///
 /// Shared between the per-port AnyTLS listener and the demux listener so both
@@ -31,16 +65,7 @@ pub fn get_config_cloned() -> AnytlsConfig {
 pub fn build_server_tls(
     anytls_cfg: &AnytlsConfig,
 ) -> Result<(Arc<tokio_rustls::TlsAcceptor>, [u8; 32]), fp_transport::Error> {
-    let tls_config = if let (Some(cert), Some(key)) = (&anytls_cfg.cert_path, &anytls_cfg.key_path) {
-        crate::anytls_util::create_server_config_from_files(cert, key)
-            .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS config: {}", e)))?
-    } else {
-        crate::anytls_util::create_server_config()
-            .map_err(|e| fp_transport::Error::UnexpectedResult(format!("TLS config: {}", e)))?
-    };
-    let tls_acceptor = Arc::new(tokio_rustls::TlsAcceptor::from(tls_config));
-    let password_hash = hash_password(&anytls_cfg.password);
-    Ok((tls_acceptor, password_hash))
+    build_server_tls_with_profile(anytls_cfg, None)
 }
 
 #[derive(Debug)]
@@ -54,9 +79,20 @@ impl fp_transport::Connector for AnytlsConnector {
 impl AnytlsConnector {
     pub async fn bind_authenticated(config: Config, authenticator: Option<fp_transport::link::Authenticator>) -> Result<Box<dyn Listener>, fp_transport::Error> {
         let anytls_cfg = get_config_cloned();
+        Self::bind_with_config(config, anytls_cfg, None, authenticator).await
+    }
+
+    /// Bind using an immutable per-listener `AnytlsConfig` and optional `TlsProfile`
+    /// without mutating process-global state.
+    pub async fn bind_with_config(
+        config: Config,
+        anytls_cfg: AnytlsConfig,
+        tls_profile: Option<crate::tls_profile::TlsProfile>,
+        authenticator: Option<fp_transport::link::Authenticator>,
+    ) -> Result<Box<dyn Listener>, fp_transport::Error> {
         let addr = SocketAddr::new(config.endpoint, config.port);
 
-        let (tls_acceptor, password_hash) = build_server_tls(&anytls_cfg)?;
+        let (tls_acceptor, password_hash) = build_server_tls_with_profile(&anytls_cfg, tls_profile.as_ref())?;
         let acceptor = Arc::new(AnytlsAcceptor::new_authenticated(tls_acceptor, password_hash, anytls_cfg, authenticator));
 
         let tcp_listener = Arc::new(

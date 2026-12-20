@@ -1462,7 +1462,7 @@ mod tests {
         assert_eq!(state.peers[0].stat.transport.load(Ordering::Relaxed), status::T_UDP_DIRECT);
         assert!(state.peers[0].init_sent_at.is_some()); assert!(relay_rx.try_recv().is_err());
         assert!(!state.relay_out.as_ref().unwrap().available());
-        targets.send_replace(vec![crate::relay::RelayTarget { public_key: Some([7; 32]), addr: "192.0.2.1:443".parse().unwrap(), anytls: false, bond: false, bond_links: None, node_id: "edge".into() }]);
+        targets.send_replace(vec![crate::relay::RelayTarget { public_key: Some([7; 32]), addr: "192.0.2.1:443".parse().unwrap(), anytls: false, bond: false, bond_links: None, node_id: "edge".into(), tls_profile: None }]);
         assert!(state.relay_out.as_ref().unwrap().available());
     }
 
@@ -1481,6 +1481,7 @@ mod tests {
             bond: false,
             bond_links: None,
             node_id: "edge".into(),
+            tls_profile: None,
         }]);
         TestRelay {
             out: RelayOut::new(sender, updates),
@@ -1972,6 +1973,7 @@ mod tests {
             bond_links: None,
             node_id: "hub-relay".into(),
             public_key: Some(relay_pub),
+            tls_profile: None,
         };
 
         let spawn_relay_client = |priv_key: StaticSecret, target: crate::relay::RelayTarget| {
@@ -2159,6 +2161,7 @@ mod tests {
             bond_links: None,
             node_id: "burst-test".into(),
             public_key: Some(*relay_pub.as_bytes()),
+            tls_profile: None,
         };
 
         let spawn_client = |priv_key: StaticSecret, t: crate::relay::RelayTarget| {

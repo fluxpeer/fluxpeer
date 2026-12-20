@@ -782,6 +782,11 @@ impl SqlStore {
         candidate
             .validate(now_unix)
             .map_err(|e| SqlStoreError::InvalidPolicy(e.to_string()))?;
+        if candidate.peer_authentication == fp_protocol::security::PeerAuthMode::PqRequired {
+            return Err(SqlStoreError::InvalidPolicy(
+                "peer_authentication=pq-required is not supported by this server".into(),
+            ));
+        }
 
         let mut tx = crate::integrity::begin(&self.pool).await?;
         let net = db::get_network(&mut *tx, network_id)

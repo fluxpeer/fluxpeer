@@ -221,6 +221,26 @@ gap until the next check; native firewall reload integration is not provided.
 NAT updates use separate tables, and iptables guard jumps precede external jumps.
 Neither backend changes the global OUTPUT policy or flushes unrelated rules.
 
+## Post-quantum security
+
+Fluxpeer supports standards-based hybrid post-quantum TLS 1.3 key exchange
+(`X25519MLKEM768`, RFC 10024) via `rustls` and `aws-lc-rs` (enabled with
+`--features tls-hybrid`, keeping default `ring` builds unchanged) for
+`control_tls` and `relay_tls_when_used`, governed by a versioned network
+security policy (`legacy`, `verified-tls13`, `hybrid-preferred`,
+`hybrid-required`) with `ETag`/`If-Match` concurrency control, time-bounded
+`legacy_exceptions`, and 0-RTT early data disabled in all strict modes.
+
+Hop-level TLS protection is tracked separately from peer-to-peer WireGuard/Noise
+tunnels. No production hybrid post-quantum peer carrier or post-quantum peer
+identity scheme is currently enabled: `peer_authentication = pq-required` is
+rejected by `control-server` (`422`), and both `peer_confidentiality =
+hybrid-required` and `peer_authentication = pq-required` fail closed on the node
+with zero application bytes sent. See
+[`docs/post-quantum-security.md`](docs/post-quantum-security.md) and
+[`docs/tls-termination.md`](docs/tls-termination.md) for configuration and
+verification details.
+
 ## Contributing & security
 
 Contributions welcome under the licenses above. Please report security issues

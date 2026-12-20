@@ -149,14 +149,29 @@ impl RelayServer {
     /// Accept clients over **AnyTLS** (TLS 1.3 + anti-fingerprint + yamux — the
     /// censorship-resistant 443 transport), bonded: each connection aggregates N
     /// TLS yamux links (health-weighted + auto-reconnect) and is message-oriented,
-    /// exactly like the TCP-bond path. `node_id` seeds the shared AnyTLS password
-    /// (process-global, read by `AnytlsConnector::bind`). The forwarding core is
-    /// the shared [`Self::serve_bonded_conn`] pump.
+    /// exactly like the TCP-bond path.
     pub async fn serve_anytls(self: Arc<Self>, config: fp_transport::Config, node_id: String) -> std::io::Result<()> {
-        fp_transport_anytls::set_anytls_config(fp_transport_anytls::AnytlsConfig::with_node_id(&node_id));
-        let listener = fp_transport_anytls::AnytlsConnector::bind_authenticated(config, Some(self.link_auth.clone()))
+        self.serve_anytls_with_config(config, fp_transport_anytls::AnytlsConfig::with_node_id(&node_id), None)
             .await
-            .map_err(std::io::Error::other)?;
+    }
+
+    /// Accept clients over AnyTLS with an explicit per-listener `AnytlsConfig`
+    /// and optional immutable `TlsProfile` (enforcing TLS 1.3 / `X25519MLKEM768`
+    /// without mutating process-global state).
+    pub async fn serve_anytls_with_config(
+        self: Arc<Self>,
+        config: fp_transport::Config,
+        anytls_cfg: fp_transport_anytls::AnytlsConfig,
+        tls_profile: Option<fp_transport_anytls::TlsProfile>,
+    ) -> std::io::Result<()> {
+        let listener = fp_transport_anytls::AnytlsConnector::bind_with_config(
+            config,
+            anytls_cfg,
+            tls_profile,
+            Some(self.link_auth.clone()),
+        )
+        .await
+        .map_err(std::io::Error::other)?;
         // Keep `_keep` alive so the listener's `closer` never fires (the process
         // lifetime owns the listener; we never explicitly close from here).
         let (_keep, mut closer) = tokio::sync::mpsc::unbounded_channel::<()>();

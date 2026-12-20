@@ -61,6 +61,7 @@ use config::Config;
 use control::{fetch_relays, resolve_from_control, stun_query};
 use peer::{Peer, send_to_peer};
 use relay::{RelayIn, RelayOut, RelayTarget, relay_supervisor_with_roam};
+pub use relay::{build_relay_tls_profile, probe_anytls_relay};
 use tcp_direct::{TcpConn, TcpIn, tcp_direct_manager};
 use util::{hex32, le_u32, local_ipv4_toward, netmask_v4, url_host};
 
@@ -70,24 +71,68 @@ type WidMap = Arc<parking_lot::RwLock<std::collections::HashMap<[u8; 32], usize>
 type CandMap = Arc<parking_lot::RwLock<std::collections::HashMap<SocketAddr, usize>>>;
 type AllowedMap = Arc<arc_swap::ArcSwap<worker::RouteTable>>;
 
+fn relay_trust_roots() -> fp_transport_anytls::TlsTrustRoots {
+    if let Some(path) = std::env::var("FLUXPEER_RELAY_TLS_CA").ok().filter(|s| !s.trim().is_empty()) {
+        match std::fs::read(&path) {
+            Ok(pem) => return fp_transport_anytls::TlsTrustRoots::CustomPem(pem),
+            Err(error) => {
+                tracing::warn!(%path, %error, "failed to read FLUXPEER_RELAY_TLS_CA; strict TLS verification will fail closed");
+                return fp_transport_anytls::TlsTrustRoots::CustomDer(Vec::new());
+            }
+        }
+    }
+    fp_transport_anytls::TlsTrustRoots::MozillaWebpki
+}
+
 /// Directory failures must not hold usable local relay/direct connectivity
 /// hostage. Only forced mode without a usable target blocks bootstrap.
 fn relay_candidates(cfg: &Config, directory: &[control::RelayDir]) -> Vec<RelayTarget> {
+    relay_candidates_with_tls(cfg, directory, cfg.local_security_floor.relay_tls_when_used, 0)
+}
+
+fn relay_candidates_with_tls(
+    cfg: &Config,
+    directory: &[control::RelayDir],
+    relay_tls_mode: fp_protocol::security::TlsLinkMode,
+    config_generation: u64,
+) -> Vec<RelayTarget> {
+    let effective_mode = relay_tls_mode.stricter(cfg.local_security_floor.relay_tls_when_used);
+    let roots = if effective_mode != fp_protocol::security::TlsLinkMode::Legacy {
+        Some(relay_trust_roots())
+    } else {
+        None
+    };
     let explicit = if cfg.resolved_relay.is_empty() { cfg.relay.as_deref().and_then(|s| s.parse::<SocketAddr>().ok()).into_iter().collect::<Vec<_>>() } else { cfg.resolved_relay.clone() };
     if !explicit.is_empty() {
+        let explicit_host = cfg.relay.as_deref().and_then(control::endpoint_server_name);
         return explicit.into_iter().filter_map(|addr| {
             let public_key = match cfg.relay_public_key.as_deref() {
                 Some(key) => hex32(key).ok(),
                 None => directory.iter().find(|entry| entry.addresses.contains(&addr)).and_then(|entry| entry.public_key),
             };
             if public_key.is_none() { tracing::warn!(%addr, "relay protocol v2 requires a valid relay_public_key or matching directory key"); return None; }
+            let node_id = cfg.relay_node_id.clone().unwrap_or_else(|| "fluxpeer-relay".into());
+            let tls_profile = if cfg.relay_anytls {
+                let server_name = explicit_host.as_deref().unwrap_or(&node_id);
+                roots.as_ref().and_then(|r| build_relay_tls_profile(effective_mode, server_name, r.clone(), config_generation))
+            } else {
+                None
+            };
             Some(RelayTarget { addr, anytls: cfg.relay_anytls, bond: cfg.relay_bond, bond_links: cfg.relay_bond_links,
-                public_key, node_id: cfg.relay_node_id.clone().unwrap_or_else(|| "fluxpeer-relay".into()) })
+                public_key, node_id, tls_profile })
         }).collect();
     }
     directory.iter().filter(|d| d.public_key.is_some()).filter(|d| control::relay_transport_matches(cfg.force_relay, d.anytls, cfg.relay_anytls, cfg.relay_bond))
-        .flat_map(|d| d.addresses.iter().map(|&addr| RelayTarget { addr, anytls: d.anytls, bond: cfg.relay_bond,
-            bond_links: cfg.relay_bond_links, public_key: d.public_key, node_id: d.node_id.clone() })).collect()
+        .flat_map(|d| {
+            let server_name = d.server_name.as_deref().unwrap_or(&d.node_id);
+            let tls_profile = if d.anytls {
+                roots.as_ref().and_then(|r| build_relay_tls_profile(effective_mode, server_name, r.clone(), config_generation))
+            } else {
+                None
+            };
+            d.addresses.iter().map(move |&addr| RelayTarget { addr, anytls: d.anytls, bond: cfg.relay_bond,
+                bond_links: cfg.relay_bond_links, public_key: d.public_key, node_id: d.node_id.clone(), tls_profile: tls_profile.clone() })
+        }).collect()
 }
 async fn bootstrap_directory_with<F, Fut>(cfg: &Config, mut fetch: F) -> std::io::Result<(Vec<control::RelayDir>, Vec<RelayTarget>, bool)>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<Vec<control::RelayDir>>> {
@@ -867,9 +912,9 @@ impl Reconciler {
         match control::poll_peers_if_changed(&self.client, &self.device_id, applied_epoch).await {
             Ok(Some(snap)) => {
                 if let (Some(cache), Some(dns)) = (&self.host.carrier_cache, &self.host.carrier_dns) { cache.connected(dns.addresses.read().clone()); }
-                let dir_res = self.refresh_directory(&snap.platform).await;
                 let sec_res = self.apply_security_from_snapshot(&snap.platform).await;
-                control_result = apply::all([dir_res, sec_res]);
+                let dir_res = self.refresh_directory(&snap.platform).await;
+                control_result = apply::all([sec_res, dir_res]);
                 self.pending = Some(snap);
             }
             Ok(None) => {},
@@ -921,7 +966,14 @@ impl Reconciler {
             directory.entries = entries.clone();
             directory.stun_pending = true;
         }
-        let targets = relay_candidates(&directory.config, &entries);
+        let effective = self.security_coord.effective();
+        let target_rev = effective.policy_revision.parse::<u64>().unwrap_or(0);
+        let targets = relay_candidates_with_tls(
+            &directory.config,
+            &entries,
+            effective.relay_tls_when_used,
+            target_rev,
+        );
         // Retain published dialer addresses until the new targets are applied.
         let mut ips: Vec<_> = entries.iter().flat_map(|r| &r.addresses).map(|a| a.ip().to_string()).collect();
         ips.extend(entries.iter().filter_map(|entry| entry.stun).map(|a| a.ip().to_string()));
@@ -2256,7 +2308,7 @@ mod exit_contract_tests {
         let (_, targets, background) = bootstrap_directory_with(&cfg, || {
             calls += 1;
             std::future::ready(if calls == 1 { Err(std::io::Error::other("directory DNS failed")) } else {
-                Ok(vec![control::RelayDir { public_key: Some([7; 32]), addresses: vec!["192.0.2.1:443".parse().unwrap()], anytls: false, node_id: "edge".into(), stun: None }])
+                Ok(vec![control::RelayDir { public_key: Some([7; 32]), addresses: vec!["192.0.2.1:443".parse().unwrap()], anytls: false, node_id: "edge".into(), server_name: None, stun: None }])
             })
         }).await.unwrap();
         assert_eq!(calls, 2); assert_eq!(targets.len(), 1); assert!(!background);
@@ -2835,7 +2887,7 @@ mod exit_contract_tests {
         let (targets, _rx) = tokio::sync::watch::channel(vec![]);
         let mut refresh = DirectoryRefresh::new(cfg, targets);
         refresh.stun = Some((udp, replies, vec![client_address.to_string()]));
-        let entries = vec![control::RelayDir { public_key: Some([7; 32]), addresses: vec!["192.0.2.1:443".parse().unwrap()], anytls: false, node_id: "edge".into(), stun: Some(stun_address) }];
+        let entries = vec![control::RelayDir { public_key: Some([7; 32]), addresses: vec!["192.0.2.1:443".parse().unwrap()], anytls: false, node_id: "edge".into(), server_name: None, stun: Some(stun_address) }];
         refresh.refresh_stun(&entries).await.unwrap();
         assert_eq!(saved.lock()["endpoints"], serde_json::json!([client_address.to_string(), "198.51.100.42:4567"]));
         reader.await.unwrap(); fixture.await.unwrap(); server.abort();
@@ -2932,7 +2984,7 @@ mod lifecycle_tests {
         cfg.relay_public_key = None;
         assert!(relay_candidates(&cfg, &[]).is_empty());
         let mut entry = control::RelayDir { addresses: vec!["192.0.2.1:443".parse().unwrap()], anytls: false,
-            node_id: "edge".into(), public_key: Some([7; 32]), stun: None };
+            node_id: "edge".into(), server_name: None, public_key: Some([7; 32]), stun: None };
         assert_eq!(relay_candidates(&cfg, &[entry.clone()])[0].public_key, Some([7; 32]));
         cfg.relay_public_key = Some("invalid".into());
         assert!(relay_candidates(&cfg, &[entry.clone()]).is_empty());

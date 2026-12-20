@@ -64,16 +64,23 @@ pub async fn serve_from_env() -> Result<(), Box<dyn std::error::Error>> {
         .and_then(|s| s.parse::<SocketAddr>().ok())
     {
         let node_id = std::env::var("FLUXPEER_RELAY_NODE_ID").unwrap_or_else(|_| "fluxpeer-relay".to_string());
+        let mut anytls_cfg = fp_transport_anytls::AnytlsConfig::with_node_id(&node_id);
+        anytls_cfg.cert_path = std::env::var("FLUXPEER_RELAY_TLS_CERT").ok().filter(|s| !s.is_empty());
+        anytls_cfg.key_path = std::env::var("FLUXPEER_RELAY_TLS_KEY").ok().filter(|s| !s.is_empty());
+        let tls_profile = parse_env_relay_tls_profile(&node_id)?;
         let s = server.clone();
         tokio::spawn(async move {
-            tracing::info!("fluxpeer relay-server AnyTLS (bonded) listening on {tls_addr}");
+            tracing::info!(
+                mode = ?tls_profile.as_ref().map(|p| p.policy),
+                "fluxpeer relay-server AnyTLS (bonded) listening on {tls_addr}"
+            );
             let config = fp_transport::Config {
                 endpoint: tls_addr.ip(),
                 port: tls_addr.port(),
                 timeout: std::time::Duration::from_secs(30),
                 tls: None,
             };
-            if let Err(e) = s.serve_anytls(config, node_id).await {
+            if let Err(e) = s.serve_anytls_with_config(config, anytls_cfg, tls_profile).await {
                 tracing::error!(error = %e, "anytls listener stopped");
             }
         });
@@ -101,4 +108,47 @@ pub async fn serve_from_env() -> Result<(), Box<dyn std::error::Error>> {
     tracing::info!("fluxpeer relay-server (plain TCP) listening on {addr}");
     server.serve(listener).await?;
     Ok(())
+}
+
+fn parse_tls_link_mode(raw: &str) -> Result<fp_protocol::security::TlsLinkMode, std::io::Error> {
+    match raw.trim() {
+        "legacy" => Ok(fp_protocol::security::TlsLinkMode::Legacy),
+        "verified-tls13" => Ok(fp_protocol::security::TlsLinkMode::VerifiedTls13),
+        "hybrid-preferred" => Ok(fp_protocol::security::TlsLinkMode::HybridPreferred),
+        "hybrid-required" => Ok(fp_protocol::security::TlsLinkMode::HybridRequired),
+        other => Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("invalid FLUXPEER_RELAY_TLS_MODE: {other:?}"),
+        )),
+    }
+}
+
+fn parse_env_relay_tls_profile(
+    default_server_name: &str,
+) -> Result<Option<fp_transport_anytls::TlsProfile>, Box<dyn std::error::Error>> {
+    let Ok(raw_mode) = std::env::var("FLUXPEER_RELAY_TLS_MODE") else {
+        return Ok(None);
+    };
+    if raw_mode.trim().is_empty() {
+        return Ok(None);
+    }
+    let mode = parse_tls_link_mode(&raw_mode)?;
+    if mode == fp_protocol::security::TlsLinkMode::Legacy {
+        return Ok(None);
+    }
+    let server_name = std::env::var("FLUXPEER_RELAY_TLS_SERVER_NAME")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| default_server_name.to_string());
+    let profile = fp_transport_anytls::TlsProfile::strict(
+        fp_transport_anytls::TlsPurpose::AnyTlsRelay,
+        mode,
+        server_name,
+        fp_transport_anytls::TlsTrustRoots::MozillaWebpki,
+        1,
+    );
+    // Validate provider availability synchronously at startup so strict hybrid
+    // builds fail closed immediately instead of silently degrading.
+    profile.build_crypto_provider()?;
+    Ok(Some(profile))
 }
