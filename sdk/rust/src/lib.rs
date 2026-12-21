@@ -636,10 +636,25 @@ impl Client {
         stun_url: Option<&str>,
         identity: (Option<&str>, Option<&str>),
     ) -> Result<Value> {
+        self.register_relay_with_bond(region, url, network_id, anytls, stun_url, identity, None).await
+    }
+
+    /// Register a relay including an optional dedicated TCP-bond listener endpoint (`bond_url`).
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_relay_with_bond(
+        &self,
+        region: &str,
+        url: &str,
+        network_id: Option<&str>,
+        anytls: bool,
+        stun_url: Option<&str>,
+        identity: (Option<&str>, Option<&str>),
+        bond_url: Option<&str>,
+    ) -> Result<Value> {
         let (node_id, public_key) = identity;
         self.http()?
             .post(self.url("/relays"))
-            .json(&json!({ "region": region, "url": url, "network_id": network_id, "anytls": anytls, "stun_url": stun_url, "node_id": node_id, "public_key": public_key }))
+            .json(&json!({ "region": region, "url": url, "network_id": network_id, "anytls": anytls, "stun_url": stun_url, "node_id": node_id, "public_key": public_key, "bond_url": bond_url }))
             .send()
             .await?
             .error_for_status()?

@@ -185,6 +185,7 @@ pub(crate) fn parse_settings(conf: &serde_json::Value) -> (Option<i32>, Vec<Stri
 pub(crate) struct RelayDir {
     pub(crate) public_key: Option<[u8; 32]>,
     pub(crate) addresses: Vec<SocketAddr>,
+    pub(crate) bond_addresses: Vec<SocketAddr>,
     pub(crate) anytls: bool,
     pub(crate) node_id: String,
     pub(crate) server_name: Option<String>,
@@ -193,9 +194,15 @@ pub(crate) struct RelayDir {
 
 /// Respect explicit transport selection without dialing a directory address
 /// using a protocol it does not advertise. Auto keeps all candidates.
-pub(crate) fn relay_transport_matches(force: bool, anytls: bool, require_anytls: bool, require_bond: bool) -> bool {
+pub(crate) fn relay_transport_matches(
+    force: bool,
+    anytls: bool,
+    has_bond: bool,
+    require_anytls: bool,
+    require_bond: bool,
+) -> bool {
     if !force { return true; }
-    if require_anytls { anytls } else if require_bond { !anytls } else { true }
+    if require_anytls { anytls } else if require_bond { has_bond } else { true }
 }
 
 /// Fetch the relay directory for this device from the control-server (one GET,
@@ -287,10 +294,24 @@ where F: Fn(String) -> Fut + Sync, Fut: std::future::Future<Output = std::io::Re
         Some(serde_json::Value::String(key)) => Some(crate::util::hex32(key)?),
         _ => return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid relay public_key")),
     };
+    let bond_addresses = match entry.get("bond_url") {
+        None | Some(serde_json::Value::Null) => Vec::new(),
+        Some(serde_json::Value::String(endpoint)) if !endpoint.trim().is_empty() => {
+            match resolve(endpoint.to_owned()).await {
+                Ok(addrs) => addrs,
+                Err(error) => {
+                    tracing::warn!(relay = id, %endpoint, %error, "directory bond_url resolution failed; keeping relay without tcp-bond");
+                    Vec::new()
+                }
+            }
+        }
+        _ => Vec::new(),
+    };
     let server_name = endpoint_server_name(url);
     Ok(Some(RelayDir {
         public_key,
         addresses,
+        bond_addresses,
         anytls: entry["anytls"].as_bool().unwrap_or(false),
         node_id: node_id.to_owned(),
         server_name,
@@ -902,11 +923,14 @@ mod tests {
     #[test]
     fn explicit_mobile_transport_filters_incompatible_directory_entries() {
         for advertised in [false, true] {
-            assert!(relay_transport_matches(true, advertised, false, false));
-            assert!(relay_transport_matches(false, advertised, true, false));
-            assert!(relay_transport_matches(false, advertised, false, true));
-            assert_eq!(relay_transport_matches(true, advertised, true, false), advertised);
-            assert_eq!(relay_transport_matches(true, advertised, false, true), !advertised);
+            for has_bond in [false, true] {
+                assert!(relay_transport_matches(false, advertised, has_bond, false, false));
+                assert!(relay_transport_matches(true, advertised, has_bond, false, false));
+                assert!(relay_transport_matches(false, advertised, has_bond, true, false));
+                assert!(relay_transport_matches(false, advertised, has_bond, false, true));
+                assert_eq!(relay_transport_matches(true, advertised, has_bond, true, false), advertised);
+                assert_eq!(relay_transport_matches(true, advertised, has_bond, false, true), has_bond);
+            }
         }
     }
 

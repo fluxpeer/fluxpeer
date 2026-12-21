@@ -401,7 +401,7 @@ pub(crate) async fn relay_supervisor(
     app_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
     carriers: Option<std::sync::Arc<crate::carriers::Cache>>,
 ) {
-    relay_supervisor_with_roam(targets, own_priv, app_out_rx, app_in_tx, carriers, None).await;
+    relay_supervisor_with_roam(targets, own_priv, app_out_rx, app_in_tx, carriers, None, None).await;
 }
 
 pub(crate) async fn relay_supervisor_with_roam(
@@ -411,6 +411,7 @@ pub(crate) async fn relay_supervisor_with_roam(
     app_in_tx: mpsc::Sender<([u8; 32], Vec<u8>)>,
     carriers: Option<std::sync::Arc<crate::carriers::Cache>>,
     mut roam: Option<tokio::sync::watch::Receiver<u64>>,
+    relay_state: Option<tokio::sync::watch::Sender<bool>>,
 ) {
     let mut idx = 0usize;
     let mut auth_backoff = AuthBackoff::default();
@@ -442,9 +443,15 @@ pub(crate) async fn relay_supervisor_with_roam(
                     "tcp"
                 };
                 tracing::info!(addr = %t.addr, transport, "relay connected");
+                if let Some(state) = &relay_state {
+                    let _ = state.send(true);
+                }
                 c
             }
             Err(e) => {
+                if let Some(state) = &relay_state {
+                    let _ = state.send(false);
+                }
                 tracing::warn!(addr = %t.addr, error = %e, "relay dial failed; trying next");
                 if let Some(cache) = &carriers {
                     cache.failed_addresses([t.addr.ip()]);
@@ -529,6 +536,9 @@ pub(crate) async fn relay_supervisor_with_roam(
                     }
                 },
             }
+        }
+        if let Some(state) = &relay_state {
+            let _ = state.send(false);
         }
         if app_gone {
             return;
@@ -669,6 +679,7 @@ mod tests {
             incoming,
             None,
             Some(roam_rx),
+            None,
         ));
         assert_eq!(tokio::time::timeout(Duration::from_secs(2), accepted_rx.recv()).await.unwrap(), Some(1));
         roam_tx.send_modify(|epoch| *epoch = epoch.wrapping_add(1));
@@ -728,12 +739,14 @@ mod tests {
             a_in_tx,
             None,
             Some(a_roam_rx),
+            None,
         ));
         let sup_b = tokio::spawn(relay_supervisor_with_roam(
             b_updates,
             b_priv,
             b_out_rx,
             b_in_tx,
+            None,
             None,
             None,
         ));
@@ -820,6 +833,83 @@ mod tests {
         drop(b_in);
         let _ = tokio::time::timeout(Duration::from_secs(2), sup_a).await;
         let _ = tokio::time::timeout(Duration::from_secs(2), sup_b).await;
+        srv_task.abort();
+    }
+
+    #[tokio::test]
+    async fn relay_state_reports_false_on_auth_failure_and_true_on_real_tcp_bond_connect() {
+        let relay_priv = StaticSecret::from([0x88; 32]);
+        let relay_pub = PublicKey::from(&relay_priv).to_bytes();
+        let server = std::sync::Arc::new(fluxpeer_relay_server::server::RelayServer::new(
+            fluxpeer_relay_server::server::Config::default(),
+            std::sync::Arc::new(fluxpeer_relay_server::server::AllowAll::default()),
+            relay_priv,
+        ));
+        // Reserve a free port for the real TCP-bond listener.
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let bond_addr = probe.local_addr().unwrap();
+        drop(probe);
+        let bond_cfg = fp_transport::Config {
+            endpoint: bond_addr.ip(),
+            port: bond_addr.port(),
+            timeout: Duration::from_secs(10),
+            tls: None,
+        };
+        let srv_task = tokio::spawn(server.clone().serve_bonded(bond_cfg));
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        let wrong_target = RelayTarget {
+            addr: bond_addr,
+            anytls: false,
+            bond: true,
+            bond_links: Some(2),
+            node_id: "bond-test".into(),
+            public_key: Some([0x99; 32]), // wrong pinned relay key -> auth fails
+            tls_profile: None,
+        };
+        let (tgt_tx, tgt_rx) = tokio::sync::watch::channel(vec![wrong_target]);
+        let (state_tx, mut state_rx) = tokio::sync::watch::channel(false);
+        let (out_tx, out_rx) = mpsc::channel(8);
+        let (in_tx, _in_rx) = mpsc::channel(8);
+        let sup = tokio::spawn(relay_supervisor_with_roam(
+            tgt_rx,
+            StaticSecret::from([0x15; 32]),
+            out_rx,
+            in_tx,
+            None,
+            None,
+            Some(state_tx),
+        ));
+
+        // Negative control: wrong key must NEVER flip relay_state to true.
+        assert!(
+            tokio::time::timeout(Duration::from_millis(250), state_rx.wait_for(|&up| up))
+                .await
+                .is_err(),
+            "failed relay auth must never report connected"
+        );
+        assert!(!*state_rx.borrow());
+
+        // Positive: update target with the real relay public key -> connects over TCP-bond and flips true.
+        let valid_target = RelayTarget {
+            addr: bond_addr,
+            anytls: false,
+            bond: true,
+            bond_links: Some(2),
+            node_id: "bond-test".into(),
+            public_key: Some(relay_pub),
+            tls_profile: None,
+        };
+        tgt_tx.send(vec![valid_target]).unwrap();
+        tokio::time::timeout(Duration::from_secs(5), state_rx.wait_for(|&up| up))
+            .await
+            .expect("valid TCP-bond relay must authenticate and report connected")
+            .unwrap();
+        assert!(*state_rx.borrow());
+
+        drop(out_tx);
+        drop(_in_rx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), sup).await;
         srv_task.abort();
     }
 

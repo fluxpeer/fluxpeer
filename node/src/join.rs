@@ -45,9 +45,24 @@ fn decode_token(token: &str) -> std::io::Result<JoinToken> {
 
 pub(crate) async fn enroll_device(token: &str, name: &str, private: &str) -> std::io::Result<serde_json::Value> {
     let JoinToken { ctrl, code } = decode_token(token)?;
-    let mut device = Client::new(ctrl.clone()).enroll(&code, name, private).await.map_err(Error::other)?;
+    let pq_kp = if fp_crypto::pq_auth::pq_auth_compiled() {
+        Some(
+            fp_crypto::PqIdentityKeypair::generate()
+                .map_err(|e| Error::other(format!("ML-DSA-65 keygen failed: {e}")))?,
+        )
+    } else {
+        None
+    };
+    let mut device = Client::new(ctrl.clone())
+        .enroll_with_pq(&code, name, private, pq_kp.as_ref())
+        .await
+        .map_err(Error::other)?;
     let object = device.as_object_mut().ok_or_else(|| Error::other("invalid enrollment response"))?;
     object.insert("control_server".into(), ctrl.into());
+    if let Some(kp) = pq_kp {
+        let seed = kp.seed_bytes();
+        object.insert("pq_private_seed".into(), hex::encode(seed.as_ref()).into());
+    }
     Ok(device)
 }
 
@@ -300,5 +315,68 @@ mod credential_boundary_tests {
             }
             server.abort();
         });
+    }
+
+    #[tokio::test]
+    async fn mobile_enroll_device_submits_ml_dsa_65_pop_and_returns_seed_and_network_name() {
+        use axum::{routing::post, Json, Router};
+        use base64::Engine;
+
+        let captured = std::sync::Arc::new(parking_lot::Mutex::new(None::<serde_json::Value>));
+        let captured_enroll = captured.clone();
+        let router = Router::new()
+            .route(
+                "/api/v1/enroll/challenge",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "challenge_id": "chal-mobile-pq",
+                        "server_pub": "55".repeat(32)
+                    }))
+                }),
+            )
+            .route(
+                "/api/v1/enroll",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let captured = captured_enroll.clone();
+                    async move {
+                        *captured.lock() = Some(body.clone());
+                        Json(serde_json::json!({
+                            "id": "dev-mobile-1",
+                            "network_id": "net-1",
+                            "network_name": "qa-net",
+                            "name": body["name"],
+                            "wg_public_key": body["wg_public_key"],
+                            "pq_auth_alg": body["pq_auth_alg"],
+                            "pq_public_key": body["pq_public_key"],
+                            "auth_token": "tok-mobile-1",
+                            "address_v4": "100.72.16.10"
+                        }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+
+        let (priv_hex, _pub_hex) = keypair().unwrap();
+        let token = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .encode(serde_json::json!({"ctrl": origin, "code": "inv-pq"}).to_string());
+        let dev = enroll_device(&format!("fp://join/{token}"), "phone-1", &priv_hex)
+            .await
+            .unwrap();
+
+        assert_eq!(dev["control_server"], origin);
+        assert_eq!(dev["network_name"], "qa-net");
+        let req = captured.lock().clone().expect("enroll request captured");
+        if fp_crypto::pq_auth::pq_auth_compiled() {
+            assert_eq!(req["pq_auth_alg"], fp_crypto::PQ_AUTH_ALG_ML_DSA_65);
+            let pq_pub = hex::decode(req["pq_public_key"].as_str().unwrap()).unwrap();
+            let pq_sig = hex::decode(req["pq_proof"].as_str().unwrap()).unwrap();
+            assert_eq!(pq_pub.len(), fp_crypto::ML_DSA_65_PUBLIC_KEY_LEN);
+            assert_eq!(pq_sig.len(), fp_crypto::ML_DSA_65_SIGNATURE_LEN);
+            let seed_hex = dev["pq_private_seed"].as_str().expect("pq_private_seed returned");
+            assert_eq!(hex::decode(seed_hex).unwrap().len(), 32);
+        }
+        server.abort();
     }
 }

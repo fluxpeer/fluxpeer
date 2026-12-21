@@ -384,6 +384,8 @@ struct RegisterRelayReq {
     node_id: Option<String>,
     #[serde(default)]
     public_key: Option<String>,
+    #[serde(default)]
+    bond_url: Option<String>,
 }
 
 // Missing identity is a legacy request; an explicit identity must be bounded visible ASCII.
@@ -402,7 +404,15 @@ async fn register_relay(
     validate_relay_identity(&req)?;
     Ok((
         StatusCode::CREATED,
-        Json(store.register_relay_authenticated(&req.region, &req.url, req.network_id, req.anytls, req.stun_url, (req.node_id, req.public_key))),
+        Json(store.register_relay_with_bond(
+            &req.region,
+            &req.url,
+            req.network_id,
+            req.anytls,
+            req.stun_url,
+            (req.node_id, req.public_key),
+            req.bond_url,
+        )),
     ))
 }
 
@@ -413,7 +423,7 @@ async fn update_relay(State(store): State<Arc<Store>>, Path(id): Path<String>, J
 
 fn relay_update(id: String, req: RegisterRelayReq) -> domain::RelayNode {
     domain::RelayNode { id, region: req.region, stun_url: req.stun_url.or_else(|| Some(req.url.clone())),
-        url: req.url, network_id: req.network_id, anytls: req.anytls, node_id: req.node_id, public_key: req.public_key }
+        url: req.url, network_id: req.network_id, anytls: req.anytls, node_id: req.node_id, public_key: req.public_key, bond_url: req.bond_url }
 }
 
 async fn list_relays(State(store): State<Arc<Store>>, Path(network_id): Path<String>) -> Json<Vec<domain::RelayNode>> {
@@ -614,6 +624,8 @@ struct EnrollResponse {
     #[serde(flatten)]
     device: domain::Device,
     auth_token: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    network_name: Option<String>,
 }
 
 /// Round 1: mint a proof-of-possession challenge for the claimed wg public key.
@@ -671,17 +683,19 @@ async fn sql_enroll(
         (None, None)
     };
 
-    s.enroll_with_pq(
-        &req.invite_code,
-        &req.name,
-        &req.wg_public_key,
-        verified_alg,
-        verified_pq_pub_hex.as_deref(),
-        now_unix(),
-    )
-    .await
-    .map(|(device, auth_token)| (StatusCode::CREATED, Json(EnrollResponse { device, auth_token })))
-    .map_err(sql_status)
+    let (device, auth_token) = s
+        .enroll_with_pq(
+            &req.invite_code,
+            &req.name,
+            &req.wg_public_key,
+            verified_alg,
+            verified_pq_pub_hex.as_deref(),
+            now_unix(),
+        )
+        .await
+        .map_err(sql_status)?;
+    let network_name = s.network_name(&device.network_id).await.ok().flatten();
+    Ok((StatusCode::CREATED, Json(EnrollResponse { device, auth_token, network_name })))
 }
 
 /// Extract a `Authorization: Bearer <token>` value.
@@ -886,10 +900,18 @@ async fn sql_register_relay(
     Json(req): Json<RegisterRelayReq>,
 ) -> Result<(StatusCode, Json<domain::RelayNode>), StatusCode> {
     validate_relay_identity(&req)?;
-    s.register_relay_authenticated(&req.region, &req.url, req.network_id, req.anytls, req.stun_url, (req.node_id, req.public_key))
-        .await
-        .map(|r| (StatusCode::CREATED, Json(r)))
-        .map_err(sql_status)
+    s.register_relay_with_bond(
+        &req.region,
+        &req.url,
+        req.network_id,
+        req.anytls,
+        req.stun_url,
+        (req.node_id, req.public_key),
+        req.bond_url,
+    )
+    .await
+    .map(|r| (StatusCode::CREATED, Json(r)))
+    .map_err(sql_status)
 }
 
 async fn sql_update_relay(State(store): State<Arc<SqlStore>>, Path(id): Path<String>, Json(req): Json<RegisterRelayReq>) -> Result<Json<domain::RelayNode>, StatusCode> {

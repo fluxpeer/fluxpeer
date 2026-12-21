@@ -79,6 +79,9 @@ pub(crate) struct Peer {
     pub(crate) rtt: Option<Duration>,
     /// When we last sent a handshake init, to sample RTT on completion.
     pub(crate) init_sent_at: Option<Instant>,
+    /// When we last sent a handshake resp (responder side), to sample RTT on the
+    /// initiator's confirmation keepalive / first transport packet.
+    pub(crate) resp_sent_at: Option<Instant>,
     pub(crate) rekey_after: Option<Instant>,
     rekey_delay: u64,
     /// Shared live counters + status for this peer (read by the status socket /
@@ -137,6 +140,7 @@ impl Peer {
             handshake_at: None,
             rtt: None,
             init_sent_at: None,
+            resp_sent_at: None,
             rekey_after: None,
             rekey_delay: 5,
             stat,
@@ -174,15 +178,29 @@ impl Peer {
     /// link latency and are ignored so they cannot inflate the liveness deadline.
     pub(crate) fn note_rtt(&mut self) {
         if let Some(t) = self.init_sent_at.take() {
-            let sample = Instant::now().duration_since(t);
-            if sample > Duration::from_secs(crate::util::RTT_SAMPLE_MAX_SECS) {
-                return;
-            }
-            self.rtt = Some(match self.rtt {
-                Some(r) => (r * 4 + sample) / 5,
-                None => sample,
-            });
+            self.record_rtt_sample(Instant::now().duration_since(t));
         }
+    }
+
+    /// Responder-side RTT sample: elapsed time from sending handshake RESP to
+    /// receiving the initiator's first authenticated transport packet (confirm keepalive).
+    pub(crate) fn note_responder_rtt(&mut self) {
+        if let Some(t) = self.resp_sent_at.take() {
+            self.record_rtt_sample(Instant::now().duration_since(t));
+        }
+    }
+
+    fn record_rtt_sample(&mut self, sample: Duration) {
+        if sample > Duration::from_secs(crate::util::RTT_SAMPLE_MAX_SECS) {
+            return;
+        }
+        let smoothed = match self.rtt {
+            Some(r) => (r * 4 + sample) / 5,
+            None => sample,
+        };
+        self.rtt = Some(smoothed);
+        let us = (smoothed.as_micros() as u64).max(1);
+        self.stat.rtt_us.store(us, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// RTT-adaptive direct-path liveness deadline, strictly clamped to
@@ -314,6 +332,7 @@ pub(crate) async fn accept_init(
             index_map.insert(idx, pk);
         }
         send_to_peer(udp, peer, force_relay, relay_out, &resp).await;
+        peer.resp_sent_at = Some(Instant::now());
     }
     tracing::info!(via, "handshake complete (responder)");
 }
@@ -361,6 +380,7 @@ pub(crate) async fn handle_wg(
         T_DATA => match peer.raw.on_recv(bytes, dbuf) {
             Ok(pkt) => {
                 let packet = if pkt.is_empty() { None } else { Some(pkt.to_vec()) };
+                peer.note_responder_rtt();
                 peer.authenticated_data();
                 if let Some(idx) = le_u32(bytes, 4) { index_map.confirm(idx, peer.pubkey); }
                 // WireGuard endpoint roaming: a decrypted (AEAD-authenticated)

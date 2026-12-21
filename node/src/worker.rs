@@ -1989,7 +1989,7 @@ mod tests {
             let (out_tx, out_rx) = mpsc::channel(64);
             let (in_tx, in_rx) = mpsc::channel(64);
             let relay_out = RelayOut::new(out_tx, rx.clone());
-            let task = tokio::spawn(crate::relay::relay_supervisor_with_roam(rx, priv_key, out_rx, in_tx, None, None));
+            let task = tokio::spawn(crate::relay::relay_supervisor_with_roam(rx, priv_key, out_rx, in_tx, None, None, None));
             (relay_out, in_rx, _tx, task)
         };
 
@@ -2178,7 +2178,7 @@ mod tests {
             let (in_tx, in_rx) = mpsc::channel(64);
             let relay_out = RelayOut::new(out_tx, rx.clone());
             let task = tokio::spawn(crate::relay::relay_supervisor_with_roam(
-                rx, priv_key, out_rx, in_tx, None, None,
+                rx, priv_key, out_rx, in_tx, None, None, None,
             ));
             (relay_out, in_rx, tx, task)
         };

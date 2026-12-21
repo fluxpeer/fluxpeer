@@ -540,11 +540,23 @@ fn enroll_impl(raw: &str) -> Value {
     };
 
     // Enrollment is anonymous even when the host has an admin password in its environment.
+    let pq_kp = if fp_crypto::pq_auth::pq_auth_compiled() {
+        match fp_crypto::PqIdentityKeypair::generate() {
+            Ok(kp) => Some(kp),
+            Err(e) => return err_val(format!("ML-DSA-65 keygen failed: {e}")),
+        }
+    } else {
+        None
+    };
     let client = fluxpeer_sdk::Client::new(ctrl.clone());
-    match rt.block_on(client.enroll(&code, &parsed.name, &parsed.wg_private_key)) {
+    match rt.block_on(client.enroll_with_pq(&code, &parsed.name, &parsed.wg_private_key, pq_kp.as_ref())) {
         Ok(mut dev) => {
             if let Some(obj) = dev.as_object_mut() {
                 obj.insert("control_server".to_string(), Value::String(ctrl));
+                if let Some(kp) = pq_kp {
+                    let seed = kp.seed_bytes();
+                    obj.insert("pq_private_seed".to_string(), Value::String(hex::encode(seed.as_ref())));
+                }
             }
             ok_val(dev)
         }

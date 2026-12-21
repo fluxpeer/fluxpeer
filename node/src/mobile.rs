@@ -32,7 +32,18 @@ fn mobile_transport(t: u8, last_handshake_unix: u64) -> &'static str {
 /// Snapshot live peer connectivity and byte counters for mobile clients.
 /// Emitted periodically alongside interface-stable `routes()` so live traffic
 /// counters update without reconfiguring or rebuilding the platform TUN.
+#[cfg(test)]
 pub(crate) fn stats_json(reg: &crate::status::StatusRegistry) -> Value {
+    stats_json_with_relay(reg, false, true)
+}
+
+/// Snapshot live peer connectivity, byte counters, and relay transport state
+/// for mobile clients so forced-relay modes never report fake-green readiness.
+pub(crate) fn stats_json_with_relay(
+    reg: &crate::status::StatusRegistry,
+    force_relay: bool,
+    relay_connected: bool,
+) -> Value {
     let mut peers = crate::status::snapshot(reg);
     peers.sort_by_key(|p| p.pubkey);
     let items: Vec<Value> = peers
@@ -68,7 +79,11 @@ pub(crate) fn stats_json(reg: &crate::status::StatusRegistry) -> Value {
             entry
         })
         .collect();
-    json!({ "peers": items })
+    json!({
+        "peers": items,
+        "forceRelay": force_relay,
+        "relayConnected": relay_connected,
+    })
 }
 
 #[derive(Default)]
@@ -288,6 +303,7 @@ mod tests {
         assert!(before["peers"][0]["lastHandshakeMs"].is_null());
 
         let init = peer_b.raw.init_handshake(a_priv.clone(), b_pub).unwrap();
+        peer_b.init_sent_at = Some(std::time::Instant::now());
         let init_idx = crate::util::le_u32(&init, 4).unwrap();
         let index_owner_a = Arc::new(parking_lot::RwLock::new(HashMap::from([(init_idx, 0usize)])));
         let index_owner_b = Arc::new(parking_lot::RwLock::new(HashMap::new()));
@@ -383,6 +399,9 @@ mod tests {
         assert_eq!(p_after1["transport"], "udp-direct");
         assert_eq!(p_after1["endpoint"], addr_b.to_string());
         assert!(p_after1["lastHandshakeMs"].as_u64().unwrap_or(0) > 0);
+        assert!(p_after1["rttMs"].as_u64().unwrap_or(0) >= 1, "initiator must report non-null rttMs");
+        let resp_stats = stats_json(&reg_b);
+        assert!(resp_stats["peers"][0]["rttMs"].as_u64().unwrap_or(0) >= 1, "responder must also report non-null rttMs");
         let tx1 = p_after1["txBytes"].as_u64().unwrap();
         let rx1 = p_after1["rxBytes"].as_u64().unwrap();
         assert!(tx1 >= 64, "expected txBytes >= 64, got {tx1}");

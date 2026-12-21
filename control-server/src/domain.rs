@@ -85,6 +85,9 @@ pub struct RelayNode {
     /// Pinned relay X25519 public key; absent legacy rows cannot serve protocol v2.
     #[serde(default)]
     pub public_key: Option<String>,
+    /// Dedicated TCP-bond listener endpoint (`host:port`), distinct from plain TCP `url`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bond_url: Option<String>,
 }
 
 /// A subnet route advertised by a device acting as a Subnet Router:

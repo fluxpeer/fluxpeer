@@ -532,6 +532,10 @@ components:
           type: string
           nullable: true
           description: "Pinned relay X25519 public key (32 bytes in hex or padded WireGuard base64); required for relay protocol v2."
+        bond_url:
+          type: string
+          nullable: true
+          description: "Dedicated TCP-bond listener host:port, distinct from plain TCP url."
     RelayNode:
       type: object
       properties:
@@ -552,6 +556,10 @@ components:
           type: string
           nullable: true
           description: "Pinned relay X25519 public key (canonical lowercase hex); absent on legacy rows that cannot serve relay protocol v2"
+        bond_url:
+          type: string
+          nullable: true
+          description: "Dedicated TCP-bond listener host:port, distinct from plain TCP url"
     PeerConfig:
       type: object
       properties:

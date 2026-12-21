@@ -123,17 +123,38 @@ fn relay_candidates_with_tls(
                 public_key, node_id, tls_profile })
         }).collect();
     }
-    directory.iter().filter(|d| d.public_key.is_some()).filter(|d| control::relay_transport_matches(cfg.force_relay, d.anytls, cfg.relay_anytls, cfg.relay_bond))
+    directory
+        .iter()
+        .filter(|d| d.public_key.is_some())
+        .filter(|d| {
+            control::relay_transport_matches(
+                cfg.force_relay,
+                d.anytls,
+                !d.bond_addresses.is_empty(),
+                cfg.relay_anytls,
+                cfg.relay_bond,
+            )
+        })
         .flat_map(|d| {
+            let use_bond = cfg.force_relay && cfg.relay_bond && !cfg.relay_anytls;
             let server_name = d.server_name.as_deref().unwrap_or(&d.node_id);
-            let tls_profile = if d.anytls {
+            let tls_profile = if !use_bond && d.anytls {
                 roots.as_ref().and_then(|r| build_relay_tls_profile(effective_mode, server_name, r.clone(), config_generation))
             } else {
                 None
             };
-            d.addresses.iter().map(move |&addr| RelayTarget { addr, anytls: d.anytls, bond: cfg.relay_bond,
-                bond_links: cfg.relay_bond_links, public_key: d.public_key, node_id: d.node_id.clone(), tls_profile: tls_profile.clone() })
-        }).collect()
+            let addrs = if use_bond { &d.bond_addresses } else { &d.addresses };
+            addrs.iter().map(move |&addr| RelayTarget {
+                addr,
+                anytls: if use_bond { false } else { d.anytls },
+                bond: use_bond,
+                bond_links: cfg.relay_bond_links,
+                public_key: d.public_key,
+                node_id: d.node_id.clone(),
+                tls_profile: tls_profile.clone(),
+            })
+        })
+        .collect()
 }
 async fn bootstrap_directory_with<F, Fut>(cfg: &Config, mut fetch: F) -> std::io::Result<(Vec<control::RelayDir>, Vec<RelayTarget>, bool)>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<Vec<control::RelayDir>>> {
@@ -170,6 +191,7 @@ where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<Vec<c
         if let Some(dns) = &cfg.carrier_dns { ips.extend(dns.addresses.read().iter().map(ToString::to_string)); }
         ips.extend(result.1.iter().map(|target| target.addr.ip().to_string()));
         ips.extend(result.0.iter().flat_map(|entry| &entry.addresses).map(|addr| addr.ip().to_string()));
+        ips.extend(result.0.iter().flat_map(|entry| &entry.bond_addresses).map(|addr| addr.ip().to_string()));
         ips.extend(result.0.iter().filter_map(|entry| entry.stun).map(|addr| addr.ip().to_string()));
         ips.extend(cfg.resolved_stun.map(|addr| addr.ip().to_string()));
         ips.sort(); ips.dedup();
@@ -1582,6 +1604,7 @@ async fn run_with(
     let control_host = url_host(&cfg.control_server)?;
     let mut relay_ips: Vec<String> = relay_targets.iter().map(|rt| rt.addr.ip().to_string()).collect();
     relay_ips.extend(relays_dir.iter().flat_map(|entry| &entry.addresses).map(|addr| addr.ip().to_string()));
+    relay_ips.extend(relays_dir.iter().flat_map(|entry| &entry.bond_addresses).map(|addr| addr.ip().to_string()));
     relay_ips.extend(relays_dir.iter().filter_map(|entry| entry.stun).map(|addr| addr.ip().to_string()));
     relay_ips.extend(eff_stun.map(|addr| addr.ip().to_string()));
     relay_ips.sort(); relay_ips.dedup();
@@ -1644,6 +1667,7 @@ async fn run_with(
     });
     let (app_in_tx, app_in_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
     let (app_out_tx, app_out_rx) = mpsc::channel::<([u8; 32], Vec<u8>)>(512);
+    let (relay_up_tx, mut relay_up_rx) = tokio::sync::watch::channel(false);
     let relay_sender = RelayOut::new(app_out_tx, targets_rx.clone());
     tasks.spawn(relay_supervisor_with_roam(
         targets_rx,
@@ -1652,6 +1676,7 @@ async fn run_with(
         app_in_tx,
         cfg.carrier_cache.clone(),
         Some(roam_rx),
+        Some(relay_up_tx),
     ));
     let (relay_in, relay_out): (Option<RelayIn>, Option<RelayOut>) = (Some(app_in_rx), Some(relay_sender));
 
@@ -1981,10 +2006,19 @@ async fn run_with(
     // receive (fail-closed). Endpoint-only roaming is left to wg/disco; the
     // tcp-direct middle rung is not live-updated (a new peer still gets udp-direct +
     // relay; revoked peers lose their session regardless). ---
+    // When forced-relay mode is active on embedded/mobile platforms, wait until
+    // the forced relay actually authenticates before signaling platform readiness
+    // so auth/connect failures remain honestly "connecting" instead of fake-green.
+    if cfg.force_relay && platform.callback.is_some() && !*relay_up_rx.borrow() {
+        tracing::info!("forced-relay mode: waiting for authenticated relay before reporting ready");
+        if relay_up_rx.wait_for(|&up| up).await.is_err() {
+            return Err(std::io::Error::other("forced relay supervisor stopped before connecting"));
+        }
+    }
     if apply_status.lock().applied_epoch == Some(init_epoch) {
         platform.applied(&desired_peers)?;
         if let Some(cb) = &stats {
-            cb(&mobile::stats_json(&status_reg).to_string());
+            cb(&mobile::stats_json_with_relay(&status_reg, cfg.force_relay, *relay_up_rx.borrow()).to_string());
         }
     }
     let mut reconciler = tokio::spawn(
@@ -2044,7 +2078,7 @@ async fn run_with(
             let _ = tx.try_send(worker::WorkerMsg::Tick);
         }
         if let Some(cb) = &stats {
-            cb(&mobile::stats_json(&status_reg).to_string());
+            cb(&mobile::stats_json_with_relay(&status_reg, cfg.force_relay, *relay_up_rx.borrow()).to_string());
         }
     }
 }
@@ -2348,7 +2382,7 @@ mod exit_contract_tests {
         let (_, targets, background) = bootstrap_directory_with(&cfg, || {
             calls += 1;
             std::future::ready(if calls == 1 { Err(std::io::Error::other("directory DNS failed")) } else {
-                Ok(vec![control::RelayDir { public_key: Some([7; 32]), addresses: vec!["192.0.2.1:443".parse().unwrap()], anytls: false, node_id: "edge".into(), server_name: None, stun: None }])
+                Ok(vec![control::RelayDir { public_key: Some([7; 32]), addresses: vec!["192.0.2.1:443".parse().unwrap()], bond_addresses: vec![], anytls: false, node_id: "edge".into(), server_name: None, stun: None }])
             })
         }).await.unwrap();
         assert_eq!(calls, 2); assert_eq!(targets.len(), 1); assert!(!background);
@@ -2928,7 +2962,7 @@ mod exit_contract_tests {
         let (targets, _rx) = tokio::sync::watch::channel(vec![]);
         let mut refresh = DirectoryRefresh::new(cfg, targets);
         refresh.stun = Some((udp, replies, vec![client_address.to_string()]));
-        let entries = vec![control::RelayDir { public_key: Some([7; 32]), addresses: vec!["192.0.2.1:443".parse().unwrap()], anytls: false, node_id: "edge".into(), server_name: None, stun: Some(stun_address) }];
+        let entries = vec![control::RelayDir { public_key: Some([7; 32]), addresses: vec!["192.0.2.1:443".parse().unwrap()], bond_addresses: vec![], anytls: false, node_id: "edge".into(), server_name: None, stun: Some(stun_address) }];
         refresh.refresh_stun(&entries).await.unwrap();
         assert_eq!(saved.lock()["endpoints"], serde_json::json!([client_address.to_string(), "198.51.100.42:4567"]));
         reader.await.unwrap(); fixture.await.unwrap(); server.abort();
@@ -3024,13 +3058,63 @@ mod lifecycle_tests {
             "control_server":"http://127.0.0.1", "listen_port":0, "tun_name":"test", "prefix_len":24, "relay":"192.0.2.1:443"})).unwrap();
         cfg.relay_public_key = None;
         assert!(relay_candidates(&cfg, &[]).is_empty());
-        let mut entry = control::RelayDir { addresses: vec!["192.0.2.1:443".parse().unwrap()], anytls: false,
+        let mut entry = control::RelayDir { addresses: vec!["192.0.2.1:443".parse().unwrap()], bond_addresses: vec![], anytls: false,
             node_id: "edge".into(), server_name: None, public_key: Some([7; 32]), stun: None };
         assert_eq!(relay_candidates(&cfg, &[entry.clone()])[0].public_key, Some([7; 32]));
         cfg.relay_public_key = Some("invalid".into());
         assert!(relay_candidates(&cfg, &[entry.clone()]).is_empty());
         cfg.relay = None; entry.public_key = None;
         assert!(relay_candidates(&cfg, &[entry]).is_empty());
+    }
+
+    #[test]
+    fn tcp_bond_uses_dedicated_bond_url_and_never_dials_plain_relay_port() {
+        let mut cfg: Config = serde_json::from_value(serde_json::json!({
+            "private_key": "00".repeat(32),
+            "device_id": "fixture",
+            "control_server": "http://127.0.0.1",
+            "listen_port": 0,
+            "tun_name": "test",
+            "prefix_len": 24,
+            "force_relay": true,
+            "relay_anytls": false,
+            "relay_bond": true
+        }))
+        .unwrap();
+
+        let plain_addr: SocketAddr = "192.0.2.10:18443".parse().unwrap();
+        let bond_addr: SocketAddr = "192.0.2.10:18445".parse().unwrap();
+
+        // Negative control: plain-only relay without bond_url MUST yield 0 candidates (fail closed).
+        let plain_only = control::RelayDir {
+            addresses: vec![plain_addr],
+            bond_addresses: vec![],
+            anytls: false,
+            node_id: "relay-1".into(),
+            server_name: None,
+            public_key: Some([7; 32]),
+            stun: None,
+        };
+        assert!(
+            relay_candidates(&cfg, std::slice::from_ref(&plain_only)).is_empty(),
+            "tcp-bond must never dial plain TCP relay port when bond_url is absent"
+        );
+
+        // Positive: relay advertising bond_url yields ONLY the dedicated bond endpoint with bond=true.
+        let mut with_bond = plain_only;
+        with_bond.bond_addresses = vec![bond_addr];
+        let targets = relay_candidates(&cfg, std::slice::from_ref(&with_bond));
+        assert_eq!(targets.len(), 1);
+        assert_eq!(targets[0].addr, bond_addr);
+        assert!(targets[0].bond);
+        assert!(!targets[0].anytls);
+
+        // Auto mode (force_relay=false) keeps using the plain TCP endpoint with bond=false.
+        cfg.force_relay = false;
+        let auto_targets = relay_candidates(&cfg, &[with_bond]);
+        assert_eq!(auto_targets.len(), 1);
+        assert_eq!(auto_targets[0].addr, plain_addr);
+        assert!(!auto_targets[0].bond);
     }
 
 }

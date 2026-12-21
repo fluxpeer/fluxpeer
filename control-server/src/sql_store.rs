@@ -731,9 +731,35 @@ impl SqlStore {
         stun_url: Option<String>,
         identity: (Option<String>, Option<String>),
     ) -> Result<RelayNode> {
-        crate::contention::retry("register_relay_authenticated", false, || self.register_relay_authenticated_once(region, url, network_id.clone(), anytls, stun_url.clone(), identity.clone())).await
+        self.register_relay_with_bond(region, url, network_id, anytls, stun_url, identity, None).await
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn register_relay_with_bond(
+        &self,
+        region: &str,
+        url: &str,
+        network_id: Option<String>,
+        anytls: bool,
+        stun_url: Option<String>,
+        identity: (Option<String>, Option<String>),
+        bond_url: Option<String>,
+    ) -> Result<RelayNode> {
+        crate::contention::retry("register_relay_authenticated", false, || {
+            self.register_relay_authenticated_once(
+                region,
+                url,
+                network_id.clone(),
+                anytls,
+                stun_url.clone(),
+                identity.clone(),
+                bond_url.clone(),
+            )
+        })
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn register_relay_authenticated_once(
         &self,
         region: &str,
@@ -742,6 +768,7 @@ impl SqlStore {
         anytls: bool,
         stun_url: Option<String>,
         identity: (Option<String>, Option<String>),
+        bond_url: Option<String>,
     ) -> Result<RelayNode> {
         let (node_id, public_key) = identity;
         let mut tx = crate::integrity::begin(&self.pool).await?;
@@ -755,6 +782,7 @@ impl SqlStore {
             stun_url: stun_url.or_else(|| Some(url.to_string())),
             node_id,
             public_key,
+            bond_url,
         };
         db::insert_relay(&mut *tx, &relay).await?;
         let networks: Vec<String> = sqlx::query_scalar("SELECT id FROM network WHERE CAST($1 AS TEXT) IS NULL OR id = $1")
@@ -775,9 +803,9 @@ impl SqlStore {
         let old = sqlx::query("SELECT network_id FROM relay WHERE id = $1").bind(&relay.id)
             .fetch_optional(&mut *tx).await?.ok_or(SqlStoreError::RelayNotFound)?;
         let old_scope: Option<String> = old.try_get("network_id")?;
-        sqlx::query("UPDATE relay SET region = $2, url = $3, network_id = $4, anytls = $5, stun_url = $6, node_id = $7, public_key = $8 WHERE id = $1")
+        sqlx::query("UPDATE relay SET region = $2, url = $3, network_id = $4, anytls = $5, stun_url = $6, node_id = $7, public_key = $8, bond_url = $9 WHERE id = $1")
             .bind(&relay.id).bind(&relay.region).bind(&relay.url).bind(&relay.network_id)
-            .bind(i64::from(relay.anytls)).bind(&relay.stun_url).bind(&relay.node_id).bind(&relay.public_key).execute(&mut *tx).await?;
+            .bind(i64::from(relay.anytls)).bind(&relay.stun_url).bind(&relay.node_id).bind(&relay.public_key).bind(&relay.bond_url).execute(&mut *tx).await?;
         let networks: Vec<String> = sqlx::query_scalar("SELECT id FROM network WHERE CAST($1 AS TEXT) IS NULL OR CAST($2 AS TEXT) IS NULL OR id = $1 OR id = $2")
             .bind(&old_scope).bind(&relay.network_id).fetch_all(&mut *tx).await?;
         for id in &networks { db::bump_network_epoch(&mut *tx, id).await?; }
@@ -789,6 +817,10 @@ impl SqlStore {
     /// Relays usable by a network: those scoped to it plus shared/official ones.
     pub async fn list_relays(&self, network_id: &str) -> Result<Vec<RelayNode>> {
         Ok(db::list_relays(&self.pool, network_id).await?)
+    }
+
+    pub async fn network_name(&self, network_id: &str) -> Result<Option<String>> {
+        Ok(db::get_network(&self.pool, network_id).await?.map(|n| n.name))
     }
 
     /// Read a network's security policy (defaults to revision 0 legacy policy when unset).
