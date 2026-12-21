@@ -17,6 +17,59 @@ pub async fn enroll(token: &str, name: &str, private: &str) -> std::io::Result<V
 }
 
 pub type RoutesFn = Arc<dyn Fn(&str) -> std::io::Result<()> + Send + Sync>;
+pub type StatsFn = Arc<dyn Fn(&str) + Send + Sync>;
+
+fn mobile_transport(t: u8, last_handshake_unix: u64) -> &'static str {
+    match t {
+        crate::status::T_UDP_DIRECT => "udp-direct",
+        crate::status::T_TCP_DIRECT => "tcp-direct",
+        crate::status::T_RELAY => "relay",
+        _ if last_handshake_unix > 0 => "idle",
+        _ => "connecting",
+    }
+}
+
+/// Snapshot live peer connectivity and byte counters for mobile clients.
+/// Emitted periodically alongside interface-stable `routes()` so live traffic
+/// counters update without reconfiguring or rebuilding the platform TUN.
+pub(crate) fn stats_json(reg: &crate::status::StatusRegistry) -> Value {
+    let mut peers = crate::status::snapshot(reg);
+    peers.sort_by_key(|p| p.pubkey);
+    let items: Vec<Value> = peers
+        .into_iter()
+        .map(|p| {
+            let pubkey = hex::encode(p.pubkey);
+            let name = p
+                .name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| pubkey[..8].to_string());
+            let last_handshake_ms = (p.last_handshake_unix > 0)
+                .then(|| p.last_handshake_unix.saturating_mul(1000));
+            let rtt_ms = (p.rtt_us > 0).then(|| ((p.rtt_us + 500) / 1000).max(1));
+            let mut entry = json!({
+                "name": name,
+                "pubkey": pubkey,
+                "endpoint": p.endpoint.map(|e| e.to_string()),
+                "transport": mobile_transport(p.transport, p.last_handshake_unix),
+                "lastHandshakeMs": last_handshake_ms,
+                "rxBytes": p.rx_bytes,
+                "txBytes": p.tx_bytes,
+                "rttMs": rtt_ms,
+            });
+            if let Some(sec) = p.security
+                && let Ok(val) = serde_json::to_value(sec.as_ref())
+                && let Some(obj) = entry.as_object_mut()
+            {
+                obj.insert("security".into(), val);
+            }
+            entry
+        })
+        .collect();
+    json!({ "peers": items })
+}
 
 #[derive(Default)]
 pub(crate) struct Reporter {
@@ -104,7 +157,7 @@ impl Backoff {
 mod tests {
     use super::*;
     fn peer(id: u8, prefixes: &[&str]) -> PeerInfo {
-        PeerInfo { pubkey: [id; 32], candidates: vec![], allowed_ips: prefixes.iter().map(|s| s.to_string()).collect(), overlay: None, exit: true, pq_public_key: None }
+        PeerInfo { name: None, pubkey: [id; 32], candidates: vec![], allowed_ips: prefixes.iter().map(|s| s.to_string()).collect(), overlay: None, exit: true, pq_public_key: None }
     }
     #[test]
     fn stable_overlay_ignores_peer_churn_but_tracks_subnets_and_actual_exit() {
@@ -148,6 +201,206 @@ mod tests {
         assert_eq!(attempts, 2);
         let pending = retry_control(true, std::future::pending::<std::io::Result<()>>);
         assert!(tokio::time::timeout(Duration::from_millis(20), pending).await.is_err());
+    }
+
+    #[test]
+    fn stats_json_serializes_live_fields_and_falls_back_to_short_pubkey() {
+        use std::sync::atomic::Ordering;
+
+        let reg = crate::status::registry();
+        let p1 = [0x22; 32];
+        let s1 = crate::status::PeerStat::new(vec!["100.72.16.2/32".into()]);
+        s1.set_name(Some("office-mac".into()));
+        *s1.endpoint.lock() = Some("203.0.113.10:51820".parse().unwrap());
+        s1.transport.store(crate::status::T_UDP_DIRECT, Ordering::Relaxed);
+        s1.last_handshake_unix.store(1_700_000_123, Ordering::Relaxed);
+        s1.rx_bytes.store(4096, Ordering::Relaxed);
+        s1.tx_bytes.store(8192, Ordering::Relaxed);
+        s1.rtt_us.store(350, Ordering::Relaxed); // sub-ms rounds up to 1 ms
+
+        let p2 = [0x11; 32];
+        let s2 = crate::status::PeerStat::new(vec!["100.72.16.3/32".into()]);
+        s2.transport.store(crate::status::T_NONE, Ordering::Relaxed);
+
+        {
+            let mut w = reg.write();
+            w.insert(p1, s1);
+            w.insert(p2, s2);
+        }
+
+        let out = stats_json(&reg);
+        let peers = out["peers"].as_array().unwrap();
+        assert_eq!(peers.len(), 2);
+        // Sorted deterministically by pubkey (0x11 before 0x22).
+        assert_eq!(peers[0]["pubkey"], hex::encode(p2));
+        assert_eq!(peers[0]["name"], "11111111");
+        assert_eq!(peers[0]["transport"], "connecting");
+        assert!(peers[0]["endpoint"].is_null());
+        assert!(peers[0]["lastHandshakeMs"].is_null());
+        assert!(peers[0]["rttMs"].is_null());
+        assert_eq!(peers[0]["rxBytes"], 0);
+        assert_eq!(peers[0]["txBytes"], 0);
+
+        assert_eq!(peers[1]["pubkey"], hex::encode(p1));
+        assert_eq!(peers[1]["name"], "office-mac");
+        assert_eq!(peers[1]["endpoint"], "203.0.113.10:51820");
+        assert_eq!(peers[1]["transport"], "udp-direct");
+        assert_eq!(peers[1]["lastHandshakeMs"], 1_700_000_123_000u64);
+        assert_eq!(peers[1]["rxBytes"], 4096);
+        assert_eq!(peers[1]["txBytes"], 8192);
+        assert_eq!(peers[1]["rttMs"], 1);
+    }
+
+    #[tokio::test]
+    async fn stats_json_tracks_real_worker_encrypted_traffic_increment() {
+        use std::collections::HashMap;
+        use tokio::net::UdpSocket;
+        use tokio::sync::mpsc;
+        use fp_crypto::x25519::{PublicKey, StaticSecret};
+
+        let a_priv = StaticSecret::from([0x11; 32]);
+        let a_pub = PublicKey::from(&a_priv);
+        let b_priv = StaticSecret::from([0x22; 32]);
+        let b_pub = PublicKey::from(&b_priv);
+
+        let udp_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let addr_a = udp_a.local_addr().unwrap();
+        let addr_b = udp_b.local_addr().unwrap();
+
+        let reg_a = crate::status::registry();
+        let reg_b = crate::status::registry();
+        let stat_b_on_a = crate::status::PeerStat::new(vec!["100.72.16.2/32".into()]);
+        stat_b_on_a.set_name(Some("peer-b".into()));
+        reg_a.write().insert(*b_pub.as_bytes(), stat_b_on_a.clone());
+
+        let stat_a_on_b = crate::status::PeerStat::new(vec!["100.72.16.1/32".into()]);
+        stat_a_on_b.set_name(Some("peer-a".into()));
+        reg_b.write().insert(*a_pub.as_bytes(), stat_a_on_b.clone());
+
+        let mut peer_b = crate::peer::Peer::fresh(*b_pub.as_bytes(), vec![addr_b], false, stat_b_on_a, &a_priv);
+        let peer_a = crate::peer::Peer::fresh(*a_pub.as_bytes(), vec![addr_a], false, stat_a_on_b, &b_priv);
+
+        let before = stats_json(&reg_a);
+        assert_eq!(before["peers"][0]["name"], "peer-b");
+        assert_eq!(before["peers"][0]["txBytes"], 0);
+        assert_eq!(before["peers"][0]["rxBytes"], 0);
+        assert!(before["peers"][0]["lastHandshakeMs"].is_null());
+
+        let init = peer_b.raw.init_handshake(a_priv.clone(), b_pub).unwrap();
+        let init_idx = crate::util::le_u32(&init, 4).unwrap();
+        let index_owner_a = Arc::new(parking_lot::RwLock::new(HashMap::from([(init_idx, 0usize)])));
+        let index_owner_b = Arc::new(parking_lot::RwLock::new(HashMap::new()));
+        let allowed_a = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::worker::RouteTable::default().with_peer(*b_pub.as_bytes(), 0, &["100.72.16.2/32".into()]),
+        ));
+        let allowed_b = Arc::new(arc_swap::ArcSwap::from_pointee(
+            crate::worker::RouteTable::default().with_peer(*a_pub.as_bytes(), 0, &["100.72.16.1/32".into()]),
+        ));
+        let (tun_a_tx, mut tun_a_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (tun_b_tx, mut tun_b_rx) = mpsc::channel::<Vec<u8>>(16);
+        let (wa_tx, wa_rx) = mpsc::channel(64);
+        let (wb_tx, wb_rx) = mpsc::channel(64);
+
+        let worker_a = crate::worker::WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer_b],
+            index_map: crate::worker::IndexTable::new(HashMap::from([(init_idx, *b_pub.as_bytes())]), index_owner_a, 0),
+            udp: udp_a.clone(),
+            relay_out: None,
+            own_priv: a_priv,
+            own_pub: a_pub,
+            force_relay: false,
+            tun_out: tun_a_tx,
+            status: reg_a.clone(),
+            allowed: allowed_a,
+        };
+        let worker_b = crate::worker::WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer_a],
+            index_map: crate::worker::IndexTable::new(HashMap::new(), index_owner_b, 0),
+            udp: udp_b.clone(),
+            relay_out: None,
+            own_priv: b_priv,
+            own_pub: b_pub,
+            force_relay: false,
+            tun_out: tun_b_tx,
+            status: reg_b.clone(),
+            allowed: allowed_b,
+        };
+
+        let task_a = tokio::spawn(worker_a.run(wa_rx));
+        let task_b = tokio::spawn(worker_b.run(wb_rx));
+
+        // Pump UDP sockets between A and B so real Noise handshake + encrypted IPv4 data traverse the workers.
+        let (udp_a_pump, udp_b_pump) = (udp_a.clone(), udp_b.clone());
+        let (wa_pump, wb_pump) = (wa_tx.clone(), wb_tx.clone());
+        let pump_a = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = udp_a_pump.recv_from(&mut buf).await {
+                if wa_pump.send(crate::worker::WorkerMsg::UdpIn { from, bytes: buf[..n].to_vec() }).await.is_err() {
+                    break;
+                }
+            }
+        });
+        let pump_b = tokio::spawn(async move {
+            let mut buf = [0u8; 2048];
+            while let Ok((n, from)) = udp_b_pump.recv_from(&mut buf).await {
+                if wb_pump.send(crate::worker::WorkerMsg::UdpIn { from, bytes: buf[..n].to_vec() }).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        udp_a.send_to(&init, addr_b).await.unwrap();
+        // Wait briefly for handshake RESP to complete, then send bidirectional IPv4 packets.
+        tokio::time::sleep(Duration::from_millis(60)).await;
+
+        let mut pkt_ab = vec![0u8; 64];
+        pkt_ab[0] = 0x45;
+        pkt_ab[2..4].copy_from_slice(&64u16.to_be_bytes());
+        pkt_ab[12..16].copy_from_slice(&[100, 72, 16, 1]);
+        pkt_ab[16..20].copy_from_slice(&[100, 72, 16, 2]);
+        wa_tx.send(crate::worker::WorkerMsg::TunEgress { pk: *b_pub.as_bytes(), pkt: pkt_ab.clone() }).await.unwrap();
+        let delivered_b = tokio::time::timeout(Duration::from_secs(2), tun_b_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(delivered_b, pkt_ab);
+
+        let mut pkt_ba = vec![0u8; 96];
+        pkt_ba[0] = 0x45;
+        pkt_ba[2..4].copy_from_slice(&96u16.to_be_bytes());
+        pkt_ba[12..16].copy_from_slice(&[100, 72, 16, 2]);
+        pkt_ba[16..20].copy_from_slice(&[100, 72, 16, 1]);
+        wb_tx.send(crate::worker::WorkerMsg::TunEgress { pk: *a_pub.as_bytes(), pkt: pkt_ba.clone() }).await.unwrap();
+        let delivered_a = tokio::time::timeout(Duration::from_secs(2), tun_a_rx.recv()).await.unwrap().unwrap();
+        assert_eq!(delivered_a, pkt_ba);
+
+        wa_tx.send(crate::worker::WorkerMsg::Tick).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+
+        let after1 = stats_json(&reg_a);
+        let p_after1 = &after1["peers"][0];
+        assert_eq!(p_after1["name"], "peer-b");
+        assert_eq!(p_after1["transport"], "udp-direct");
+        assert_eq!(p_after1["endpoint"], addr_b.to_string());
+        assert!(p_after1["lastHandshakeMs"].as_u64().unwrap_or(0) > 0);
+        let tx1 = p_after1["txBytes"].as_u64().unwrap();
+        let rx1 = p_after1["rxBytes"].as_u64().unwrap();
+        assert!(tx1 >= 64, "expected txBytes >= 64, got {tx1}");
+        assert!(rx1 >= 96, "expected rxBytes >= 96, got {rx1}");
+
+        // Send a second packet and prove monotonic increment.
+        wa_tx.send(crate::worker::WorkerMsg::TunEgress { pk: *b_pub.as_bytes(), pkt: pkt_ab.clone() }).await.unwrap();
+        let _ = tokio::time::timeout(Duration::from_secs(2), tun_b_rx.recv()).await.unwrap().unwrap();
+        let after2 = stats_json(&reg_a);
+        let tx2 = after2["peers"][0]["txBytes"].as_u64().unwrap();
+        assert!(tx2 > tx1, "expected monotonic txBytes increment: {tx2} > {tx1}");
+
+        pump_a.abort();
+        pump_b.abort();
+        drop(wa_tx);
+        drop(wb_tx);
+        let _ = task_a.await;
+        let _ = task_b.await;
     }
 
     #[tokio::test]

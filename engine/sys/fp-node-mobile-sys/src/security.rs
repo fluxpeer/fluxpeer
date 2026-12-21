@@ -114,6 +114,14 @@ impl SecurityStreamState {
         Some(snap)
     }
 
+    /// Returns true only while `generation` matches the active live engine.
+    pub fn is_live(&self, generation: u64) -> bool {
+        self.inner
+            .lock()
+            .as_ref()
+            .is_some_and(|slot| slot.generation == generation)
+    }
+
     /// Read the current snapshot, rejecting stale generations or stopped engines.
     pub fn read(&self, generation: u64) -> io::Result<Value> {
         let guard = self.inner.lock();

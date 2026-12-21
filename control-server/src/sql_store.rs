@@ -673,6 +673,7 @@ impl SqlStore {
             }
             let exit = is_exit(&d.id);
             peers.push(PeerConfig {
+                name: Some(d.name),
                 wg_public_key: d.wg_public_key,
                 allowed_ips,
                 endpoints,

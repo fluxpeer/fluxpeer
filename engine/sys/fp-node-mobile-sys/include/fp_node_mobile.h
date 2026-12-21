@@ -3,7 +3,8 @@
 #define FP_NODE_MOBILE_H
 #include <stdint.h>
 // Event: 1 = applied routes (return 0 only after OS settings succeed),
-// 2 = ready, 3 = engine exit, 4 = security snapshot (when emit_security_events=true).
+// 2 = ready, 3 = engine exit, 4 = security snapshot (when emit_security_events=true),
+// 5 = live peer stats snapshot.
 // JSON is borrowed for the duration of the call.
 // Never synchronously stop from a callback; stop joins the engine thread.
 typedef int32_t (*fp_mobile_event)(uint64_t generation, uint32_t event, const char *json);

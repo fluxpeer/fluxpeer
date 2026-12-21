@@ -103,6 +103,9 @@ pub struct Route {
 /// A peer entry in a device's pushed/pulled config (≈ wg `[Peer]`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerConfig {
+    /// Human-readable device name, if known by the control-plane.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub wg_public_key: String,
     /// Overlay addresses the peer owns (`<v4>/32`, `<v6>/128`); subnet routes
     /// append here. An approved default route (`0.0.0.0/0`) is STILL listed here

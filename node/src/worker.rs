@@ -115,6 +115,7 @@ pub(crate) enum WorkerMsg {
     /// Reconcile (REVOKE-1): a peer JOINED the network — build its session and start
     /// handshaking (initiator side sends the first init). Idempotent.
     AddPeer {
+        name: Option<String>,
         pubkey: [u8; 32],
         candidates: Vec<SocketAddr>,
         allowed_ips: Vec<String>,
@@ -394,13 +395,14 @@ impl WorkerState {
                 self.on_tcp_conn(pk, conn_gen, out).await;
             }
             WorkerMsg::AddPeer {
+                name,
                 pubkey,
                 candidates,
                 allowed_ips,
                 initiator,
             } => {
                 gso.flush(&self.udp).await;
-                self.on_add_peer(pubkey, candidates, allowed_ips, initiator).await;
+                self.on_add_peer(name, pubkey, candidates, allowed_ips, initiator).await;
             }
             WorkerMsg::RemovePeer(pk) => self.on_remove_peer(pk),
             WorkerMsg::UpdateCandidates { pubkey, candidates } => {
@@ -873,6 +875,7 @@ impl WorkerState {
     /// sends the first handshake init, exactly like the initial setup loop.
     async fn on_add_peer(
         &mut self,
+        name: Option<String>,
         pubkey: [u8; 32],
         candidates: Vec<SocketAddr>,
         allowed_ips: Vec<String>,
@@ -882,6 +885,7 @@ impl WorkerState {
             return; // already have it (idempotent re-add)
         }
         let stat = PeerStat::new(allowed_ips);
+        stat.set_name(name);
         self.status.write().insert(pubkey, stat.clone());
         let mut peer = Peer::fresh(pubkey, candidates, self.force_relay, stat, &self.own_priv);
         peer.disco_routes = self.disco_routes.clone();

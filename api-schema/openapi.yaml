@@ -555,6 +555,7 @@ components:
     PeerConfig:
       type: object
       properties:
+        name: { type: string, nullable: true, description: "Human-readable peer device name" }
         wg_public_key: { type: string, pattern: "^[0-9a-f]{64}$", description: Canonical lowercase hex public key }
         allowed_ips: { type: array, items: { type: string } }
         endpoints: { type: array, items: { type: string } }

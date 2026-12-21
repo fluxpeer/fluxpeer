@@ -152,6 +152,29 @@ fn report_routes(generation: jlong, json: &str) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Publish live peer list and traffic counters; the service fences stale generations.
+fn report_stats(generation: jlong, json: &str) {
+    let (Some(vm), Some(class)) = (JVM.get(), NODE_CLASS.get()) else {
+        return;
+    };
+    let Ok(mut env) = vm.attach_current_thread() else {
+        return;
+    };
+    let Ok(value) = env.new_string(json) else {
+        clear_upcall_exception(&mut env, "onStats/new_string");
+        return;
+    };
+    if let Err(error) = env.call_static_method(
+        class,
+        "onStats",
+        "(JLjava/lang/String;)V",
+        &[JValue::Long(generation), JValue::Object(&value)],
+    ) {
+        tracing::warn!(%error, "[jni] onStats upcall unavailable or failed");
+        clear_upcall_exception(&mut env, "onStats");
+    }
+}
+
 /// Optional ABI v2 upcall: `FluxpeerNode.onSecuritySnapshot(generation, json)`.
 /// Invoked only when caller opts in with `emit_security_events: true`.
 fn report_security_snapshot(generation: jlong, json: &str) {
@@ -269,8 +292,21 @@ pub extern "system" fn Java_dev_fluxpeer_fluxpeer_FluxpeerNode_runNode<'l>(
                 }
                 Ok(())
             });
+            let stats: fluxpeer_node::mobile::StatsFn = Arc::new(move |json| {
+                if !SECURITY_STATE.is_live(gen_u64) {
+                    return;
+                }
+                report_stats(generation, json);
+            });
             let engine = async move {
-                fluxpeer_node::run_embedded_with_routes(&cfg, fd.into_raw_fd(), Some(protect), Some(routes)).await
+                fluxpeer_node::run_embedded_with_callbacks(
+                    &cfg,
+                    fd.into_raw_fd(),
+                    Some(protect),
+                    Some(routes),
+                    Some(stats),
+                )
+                .await
             };
             tokio::select! {
                 r = engine => {

@@ -52,6 +52,8 @@ pub(crate) struct PeerStat {
     pub(crate) endpoint: Mutex<Option<SocketAddr>>,
     /// Current cryptokey routes, updated by reconciliation and read by status.
     pub(crate) allowed_ips: RwLock<Vec<String>>,
+    /// Optional human-readable device name from control-server.
+    pub(crate) name: RwLock<Option<String>>,
     /// Fail-closed security enforcement flag (owned/written exclusively by the worker).
     pub(crate) security_blocked: AtomicBool,
     /// Single-instant immutable security snapshot published by the owning worker.
@@ -69,6 +71,7 @@ impl PeerStat {
             transport: AtomicU8::new(T_NONE),
             endpoint: Mutex::new(None),
             allowed_ips: RwLock::new(allowed_ips),
+            name: RwLock::new(None),
             security_blocked: AtomicBool::new(false),
             security: RwLock::new(None),
         })
@@ -82,6 +85,9 @@ impl PeerStat {
     pub(crate) fn mark_handshake(&self) {
         self.last_handshake_unix.store(now_unix(), Ordering::Relaxed);
     }
+    pub(crate) fn set_name(&self, name: Option<String>) {
+        *self.name.write() = name;
+    }
 }
 
 /// `peer pubkey → its shared stat`. Workers insert on add, remove on revoke.
@@ -93,6 +99,7 @@ pub(crate) fn registry() -> StatusRegistry {
 
 /// A flat, owned snapshot of one peer for serialisation (JSON / wg-UAPI).
 pub(crate) struct PeerSnapshot {
+    pub(crate) name: Option<String>,
     pub(crate) pubkey: [u8; 32],
     pub(crate) endpoint: Option<SocketAddr>,
     pub(crate) transport: u8,
@@ -110,6 +117,7 @@ pub(crate) fn snapshot(reg: &StatusRegistry) -> Vec<PeerSnapshot> {
     reg.read()
         .iter()
         .map(|(pk, s)| PeerSnapshot {
+            name: s.name.read().clone(),
             pubkey: *pk,
             endpoint: *s.endpoint.lock(),
             transport: s.transport.load(Ordering::Relaxed),

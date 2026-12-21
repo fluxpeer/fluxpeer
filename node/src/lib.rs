@@ -1097,6 +1097,14 @@ impl Reconciler {
                 errors.push(result);
             }
             self.desired = desired;
+            {
+                let reg = self.status_reg.read();
+                for peer in &self.desired {
+                    if let Some(stat) = reg.get(&peer.pubkey) {
+                        stat.set_name(peer.name.clone());
+                    }
+                }
+            }
             if ready && errors.iter().skip(2).all(Result::is_ok) { self.pending = None; }
             return apply::all(errors);
         }
@@ -1169,6 +1177,7 @@ impl Reconciler {
     async fn add_peer(&mut self, pi: control::PeerInfo) -> ApplyResult {
         let wid = self.ordinal % self.n;
         self.send_worker(wid, worker::WorkerMsg::AddPeer {
+            name: pi.name.clone(),
             pubkey: pi.pubkey, candidates: pi.candidates.clone(), allowed_ips: pi.allowed_ips.clone(),
             initiator: self.own_pub.as_bytes() < &pi.pubkey,
         }).await?;
@@ -1266,7 +1275,7 @@ pub async fn run(cfg_path: &str) -> std::io::Result<()> {
     #[cfg(windows)]
     route::windows::begin(&iface)?;
     let result = match firewall::client::ensure_exclusive_at(std::path::Path::new(carriers::ROOT), &iface) {
-        Ok(()) => run_with(cfg, None, None).await,
+        Ok(()) => run_with(cfg, None, None, None).await,
         Err(error) => Err(error),
     };
     if let Err(error) = &result
@@ -1293,13 +1302,24 @@ pub async fn run_embedded(cfg_json: &str, tun_fd: i32, protect: Option<ProtectFn
 
 /// Embedded entry with an applied-route observer for the platform VPN owner.
 pub async fn run_embedded_with_routes(cfg_json: &str, tun_fd: i32, protect: Option<ProtectFn>, routes: Option<mobile::RoutesFn>) -> std::io::Result<()> {
+    run_embedded_with_callbacks(cfg_json, tun_fd, protect, routes, None).await
+}
+
+/// Embedded entry with applied-route and periodic live peer-stats observers for mobile VPN owners.
+pub async fn run_embedded_with_callbacks(
+    cfg_json: &str,
+    tun_fd: i32,
+    protect: Option<ProtectFn>,
+    routes: Option<mobile::RoutesFn>,
+    stats: Option<mobile::StatsFn>,
+) -> std::io::Result<()> {
     #[cfg(unix)]
     let mut fd_guard = InjectedFdGuard(Some(tun_fd));
     let mut cfg: Config = serde_json::from_str(cfg_json).map_err(std::io::Error::other)?;
     cfg.tun_fd = Some(tun_fd);
     #[cfg(unix)]
     fd_guard.disarm(); // run_with takes ownership on its first poll below
-    run_with(cfg, protect, routes).await
+    run_with(cfg, protect, routes, stats).await
 }
 
 async fn refresh_explicit_carriers(cfg: &mut Config) -> std::io::Result<()> {
@@ -1356,7 +1376,12 @@ async fn start_client_guard(cfg: &mut Config, shutdown: &Shutdown) -> std::io::R
     Ok(Some(guard))
 }
 
-async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mobile::RoutesFn>) -> std::io::Result<()> {
+async fn run_with(
+    mut cfg: Config,
+    protect: Option<ProtectFn>,
+    routes: Option<mobile::RoutesFn>,
+    stats: Option<mobile::StatsFn>,
+) -> std::io::Result<()> {
     #[cfg(not(unix))]
     if protect.is_some() || cfg.tun_fd.is_some() {
         return Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "injected POSIX descriptors require Unix"));
@@ -1696,6 +1721,7 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
         }
         known.insert(pi.pubkey, (wid, pi.candidates.clone(), pi.allowed_ips.clone()));
         let stat = status::PeerStat::new(pi.allowed_ips.clone());
+        stat.set_name(pi.name.clone());
         status_reg.write().insert(pi.pubkey, stat.clone());
         allowed = allowed.with_peer(pi.pubkey, wid, &pi.allowed_ips);
         let mut peer = Peer::fresh(pi.pubkey, pi.candidates, cfg.force_relay, stat, &own_priv);
@@ -1955,7 +1981,12 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
     // receive (fail-closed). Endpoint-only roaming is left to wg/disco; the
     // tcp-direct middle rung is not live-updated (a new peer still gets udp-direct +
     // relay; revoked peers lose their session regardless). ---
-    if apply_status.lock().applied_epoch == Some(init_epoch) { platform.applied(&desired_peers)?; }
+    if apply_status.lock().applied_epoch == Some(init_epoch) {
+        platform.applied(&desired_peers)?;
+        if let Some(cb) = &stats {
+            cb(&mobile::stats_json(&status_reg).to_string());
+        }
+    }
     let mut reconciler = tokio::spawn(
         Reconciler {
             platform,
@@ -2011,6 +2042,9 @@ async fn run_with(mut cfg: Config, protect: Option<ProtectFn>, routes: Option<mo
         }
         for tx in &wtxs {
             let _ = tx.try_send(worker::WorkerMsg::Tick);
+        }
+        if let Some(cb) = &stats {
+            cb(&mobile::stats_json(&status_reg).to_string());
         }
     }
 }
@@ -2111,7 +2145,7 @@ mod exit_contract_tests {
         let mut config = directory_config(None, false);
         config.private_key = "malformed-key".into();
         config.tun_fd = Some(injected.into_raw_fd());
-        let error = run_with(config, None, None).await.unwrap_err();
+        let error = run_with(config, None, None, None).await.unwrap_err();
         assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
         assert_eq!(other.read(&mut [0; 1]).unwrap(), 0);
     }
@@ -2680,6 +2714,7 @@ mod exit_contract_tests {
     }
     fn peer(id: u8, endpoint: &str, prefixes: &[&str]) -> control::PeerInfo {
         control::PeerInfo {
+            name: None,
             pubkey: [id; 32], candidates: vec![endpoint.parse().unwrap()],
             allowed_ips: prefixes.iter().map(|s| s.to_string()).collect(),
             overlay: None, exit: true, pq_public_key: None,

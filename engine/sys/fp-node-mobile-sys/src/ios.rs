@@ -9,6 +9,15 @@ static ENGINE: Mutex<Option<Engine>> = Mutex::new(None);
 static SECURITY_STATE: crate::security::SecurityStreamState = crate::security::SecurityStreamState::new();
 /// Additive ABI v2 event code for opt-in security snapshot delivery (`emit_security_events: true`).
 const EVENT_SECURITY_SNAPSHOT: u32 = 4;
+/// Live peer list and traffic stats snapshot (generation-fenced).
+const EVENT_STATS: u32 = 5;
+
+fn emit_stats_event(callback: Event, generation: u64, json: &str) -> bool {
+    if !SECURITY_STATE.is_live(generation) {
+        return false;
+    }
+    event(callback, generation, EVENT_STATS, json).is_ok()
+}
 fn output(value: io::Result<Value>) -> *mut c_char {
     let value = match value { Ok(value) => json!({"code":200,"result":value}), Err(error) => json!({"code":201,"message":error.to_string()}) };
     CString::new(value.to_string()).map(CString::into_raw).unwrap_or(std::ptr::null_mut())
@@ -94,8 +103,20 @@ pub unsafe extern "C" fn fp_mobile_start(config: *const c_char, fd: i32, generat
                     }
                     Ok(())
                 });
+                let stats: fluxpeer_node::mobile::StatsFn = Arc::new(move |json: &str| {
+                    let _ = emit_stats_event(callback, generation, json);
+                });
                 let result = rt.block_on(async move {
-                    let engine = async move { fluxpeer_node::run_embedded_with_routes(&config, fd.into_raw_fd(), None, Some(routes)).await };
+                    let engine = async move {
+                        fluxpeer_node::run_embedded_with_callbacks(
+                            &config,
+                            fd.into_raw_fd(),
+                            None,
+                            Some(routes),
+                            Some(stats),
+                        )
+                        .await
+                    };
                     tokio::select! { result = engine => Some(result), _ = receive => None }
                 });
                 crate::runtime::shutdown(rt);
@@ -160,6 +181,31 @@ mod tests {
         }
         assert!(receive.try_recv().is_err()); *EVENTS.lock() = None;
         assert!(fd.local_addr().is_ok());
+    }
+
+    #[test]
+    fn stats_event_is_generation_fenced() {
+        let _serial = TEST_SERIAL.lock();
+        let (send, receive) = std::sync::mpsc::channel();
+        *EVENTS.lock() = Some(send);
+        let _ = SECURITY_STATE.reset(77);
+
+        // Stale generation is silently rejected and never delivered.
+        assert!(!emit_stats_event(accept, 76, r#"{"peers":[]}"#));
+        assert!(receive.try_recv().is_err());
+
+        // Matching live generation delivers EVENT_STATS (kind = 5) with intact JSON payload.
+        let payload = r#"{"peers":[{"name":"mac","pubkey":"aa","transport":"udp-direct","rxBytes":128,"txBytes":256}]}"#;
+        assert!(emit_stats_event(accept, 77, payload));
+        let (generation, kind, body) = receive.recv_timeout(std::time::Duration::from_secs(1)).unwrap();
+        assert_eq!((generation, kind), (77, EVENT_STATS));
+        assert_eq!(body, payload);
+
+        // After clearing generation, further stats deliveries are rejected.
+        SECURITY_STATE.clear(77);
+        assert!(!emit_stats_event(accept, 77, payload));
+        assert!(receive.try_recv().is_err());
+        *EVENTS.lock() = None;
     }
 
     #[test]

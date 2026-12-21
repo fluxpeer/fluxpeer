@@ -130,6 +130,7 @@ pub(crate) fn terminal_control_error(error: &std::io::Error) -> bool {
 /// Static info about one peer, resolved from the control-server config-pull.
 #[derive(Clone)]
 pub(crate) struct PeerInfo {
+    pub(crate) name: Option<String>,
     pub(crate) pubkey: [u8; 32],
     pub(crate) candidates: Vec<SocketAddr>,
     pub(crate) allowed_ips: Vec<String>,
@@ -471,7 +472,13 @@ pub(crate) fn parse_peers(conf: &serde_json::Value) -> Vec<PeerInfo> {
                     } else {
                         None
                     };
+                    let name = p["name"]
+                        .as_str()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
                     Some(PeerInfo {
+                        name,
                         pubkey,
                         candidates,
                         allowed_ips,
@@ -905,6 +912,7 @@ mod tests {
 
     fn peer(pk: u8, exit: bool, endpoints: &[&str], allowed: &[&str]) -> PeerInfo {
         PeerInfo {
+            name: None,
             pubkey: [pk; 32],
             candidates: endpoints.iter().filter_map(|s| s.parse().ok()).collect(),
             allowed_ips: allowed.iter().map(|s| s.to_string()).collect(),

@@ -458,6 +458,7 @@ impl Store {
                     .iter()
                     .any(|(did, prefix)| did == &d.id && is_default_prefix(prefix));
                 PeerConfig {
+                    name: Some(d.name.clone()),
                     wg_public_key: d.wg_public_key.clone(),
                     allowed_ips,
                     endpoints: g.endpoints.get(&d.id).cloned().unwrap_or_default(),
