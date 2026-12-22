@@ -18,7 +18,7 @@ mod sockaddr;
 pub use self::sockaddr::SockAddr;
 
 mod fd;
-pub use self::fd::Fd;
+pub use self::fd::{Fd, tune_dgram_socket_buffers};
 
 mod split;
 pub use self::split::{Reader, Writer};

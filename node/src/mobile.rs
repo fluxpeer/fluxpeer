@@ -83,6 +83,69 @@ pub(crate) fn stats_json_with_relay(
         "peers": items,
         "forceRelay": force_relay,
         "relayConnected": relay_connected,
+        "bootstrapStatus": "ready",
+        "retryAttempt": 0,
+        "lastControlError": Value::Null,
+    })
+}
+
+/// Sanitize a control-plane bootstrap error for mobile UI diagnostics without
+/// leaking bearer tokens, embedded URL credentials, or long hex keys.
+pub(crate) fn sanitize_control_error(error: &std::io::Error) -> String {
+    let mut text = error.to_string().replace(['\r', '\n'], " ");
+    // Strip URL userinfo (`https://user:pass@host` -> `https://[redacted]@host`).
+    while let Some(scheme_pos) = text.find("://") {
+        let after = scheme_pos + 3;
+        let rest = &text[after..];
+        let slash = rest.find('/').unwrap_or(rest.len());
+        if let Some(at_rel) = rest[..slash].find('@') {
+            let mut next = String::with_capacity(text.len());
+            next.push_str(&text[..after]);
+            next.push_str("[redacted]@");
+            next.push_str(&rest[at_rel + 1..]);
+            text = next;
+        } else {
+            break;
+        }
+    }
+    let words: Vec<String> = text
+        .split_whitespace()
+        .map(|tok| {
+            let lower = tok.to_ascii_lowercase();
+            if lower.contains("bearer")
+                || lower.contains("auth_token")
+                || lower.contains("private_key")
+                || lower.contains("password")
+                || (tok.len() >= 32 && tok.bytes().all(|b| b.is_ascii_hexdigit()))
+            {
+                "[redacted]".to_string()
+            } else {
+                tok.to_string()
+            }
+        })
+        .collect();
+    let joined = words.join(" ");
+    let trimmed = joined.trim();
+    if trimmed.is_empty() {
+        return "connection failed".to_string();
+    }
+    if trimmed.chars().count() > 140 {
+        let mut clipped: String = trimmed.chars().take(139).collect();
+        clipped.push('…');
+        clipped
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// Diagnostic stats payload emitted while initial control bootstrap is retrying.
+pub(crate) fn bootstrap_stats_json(attempt: u32, error: &std::io::Error) -> Value {
+    let detail = sanitize_control_error(error);
+    json!({
+        "peers": [],
+        "bootstrapStatus": "retrying",
+        "retryAttempt": attempt,
+        "lastControlError": format!("Control server unreachable (attempt {attempt}): {detail}"),
     })
 }
 
@@ -142,14 +205,33 @@ fn routes(config: &Value, peers: &[PeerInfo]) -> Value {
 
 /// Bootstrap stays alive across missing connectivity; dropping this future stops
 /// both an in-flight asynchronous request and its backoff immediately.
-pub(crate) async fn retry_control<T, F, Fut>(retry: bool, mut request: F) -> std::io::Result<T>
+#[cfg(test)]
+pub(crate) async fn retry_control<T, F, Fut>(retry: bool, request: F) -> std::io::Result<T>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<T>> {
+    retry_control_with_observer(retry, |_, _| {}, request).await
+}
+
+/// Same as [`retry_control`] but notifies `on_retry(attempt, error)` before each
+/// backoff wait so mobile UIs can display live control-plane retry diagnostics.
+pub(crate) async fn retry_control_with_observer<T, F, Fut, O>(
+    retry: bool,
+    mut on_retry: O,
+    mut request: F,
+) -> std::io::Result<T>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<T>>,
+    O: FnMut(u32, &std::io::Error),
+{
     let mut backoff = Backoff::default();
+    let mut attempt = 0u32;
     loop {
         match request().await {
             Ok(value) => return Ok(value),
             Err(error) if retry && !crate::control::terminal_control_error(&error) => {
-                tracing::warn!(%error, "mobile control unavailable; retrying without stopping VPN");
+                attempt = attempt.saturating_add(1);
+                on_retry(attempt, &error);
+                tracing::warn!(attempt, %error, "mobile control unavailable; retrying without stopping VPN");
                 backoff.wait().await;
             }
             Err(error) => return Err(error),
@@ -420,6 +502,221 @@ mod tests {
         drop(wb_tx);
         let _ = task_a.await;
         let _ = task_b.await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate1_darwin_dgram_tun_writer_survives_4096_burst_and_65535_mtu() {
+        use std::os::fd::FromRawFd;
+        use tokio::sync::mpsc;
+
+        let mut pair = [-1i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) }, 0);
+        fp_tun::platform::posix::tune_dgram_socket_buffers(pair[1]);
+        assert_eq!(unsafe { libc::fcntl(pair[1], libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+        let recv_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pair[1]) };
+
+        let dgram = fp_tun::AsyncDgramFd::new(pair[0], 1380, true).unwrap();
+        let framed = dgram.into_framed(true);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(4200);
+        let writer = tokio::spawn(crate::run_tun_writer(framed, rx));
+
+        // Blast 4096 x 1380B (> 5.5 MiB, exceeding 4 MiB RCVBUF) + 9000B + 65535B high-MTU packets.
+        let mut pkt = vec![0u8; 1380];
+        pkt[0] = 0x45;
+        pkt[2..4].copy_from_slice(&(1380u16).to_be_bytes());
+        for seq in 0u32..4096 {
+            pkt[4..8].copy_from_slice(&seq.to_be_bytes());
+            tx.send(pkt.clone()).await.unwrap();
+        }
+        for big_len in [9000usize, 65535usize] {
+            let mut big = vec![0x5a; big_len];
+            big[0] = 0x45;
+            big[2..4].copy_from_slice(&(big_len as u16).to_be_bytes());
+            tx.send(big).await.unwrap();
+        }
+
+        // Wait briefly for writer to enter the burst, then enqueue the sentinel and
+        // drain every received frame until the sentinel arrives, verifying zero
+        // sticky/concatenated frames and full writer survival on both Darwin and Linux.
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        assert!(!writer.is_finished(), "tun_writer must survive >5.5MiB burst and 65535B MTU");
+
+        let mut sentinel = vec![0xcd; 1380];
+        sentinel[0] = 0x45;
+        sentinel[2..4].copy_from_slice(&(1380u16).to_be_bytes());
+        sentinel[8..16].copy_from_slice(b"SENTINEL");
+        tx.send(sentinel.clone()).await.unwrap();
+
+        use std::os::fd::AsRawFd;
+        let mut drain_buf = vec![0u8; 65539];
+        let mut drained = 0usize;
+        let mut got = None;
+        for _ in 0..400 {
+            let mut progressed = false;
+            loop {
+                let n = unsafe {
+                    libc::recv(
+                        recv_fd.as_raw_fd(),
+                        drain_buf.as_mut_ptr().cast(),
+                        drain_buf.len(),
+                        0,
+                    )
+                };
+                if n <= 0 {
+                    break;
+                }
+                progressed = true;
+                drained += 1;
+                let frame = &drain_buf[..n as usize];
+                assert!(frame.len() >= 24, "received truncated tun frame: {}", frame.len());
+                let ip_len = u16::from_be_bytes([frame[6], frame[7]]) as usize;
+                assert_eq!(frame.len(), 4 + ip_len, "frame must never concatenate/stick multiple packets");
+                if frame.len() == 4 + sentinel.len() && &frame[4..] == sentinel.as_slice() {
+                    got = Some(frame.to_vec());
+                    break;
+                }
+            }
+            if got.is_some() {
+                break;
+            }
+            if !progressed {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        assert!(drained > 0, "expected buffered packets on receiver");
+        let frame = got.expect("sentinel packet must arrive cleanly after burst");
+        assert_eq!(frame.len(), 4 + sentinel.len(), "frame must not concatenate/stick multiple packets");
+        assert_eq!(&frame[4..], sentinel.as_slice());
+
+        drop(tx);
+        let written = tokio::time::timeout(Duration::from_secs(2), writer).await.unwrap().unwrap();
+        assert_eq!(written, 4096 + 2 + 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn gate1_enobufs_negative_control_absorbs_errno55_and_recovers_clean_frame() {
+        use std::os::fd::{AsRawFd, FromRawFd};
+        use tokio::sync::mpsc;
+
+        let mut pair = [-1i32; 2];
+        assert_eq!(unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_DGRAM, 0, pair.as_mut_ptr()) }, 0);
+        // Deliberately shrink receiver SO_RCVBUF to 4096 bytes and DO NOT consume to force real errno=55 ENOBUFS.
+        let tiny_rcv: libc::c_int = 4096;
+        assert_eq!(
+            unsafe {
+                libc::setsockopt(
+                    pair[1],
+                    libc::SOL_SOCKET,
+                    libc::SO_RCVBUF,
+                    (&tiny_rcv as *const libc::c_int).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                )
+            },
+            0
+        );
+        assert_eq!(unsafe { libc::fcntl(pair[1], libc::F_SETFL, libc::O_NONBLOCK) }, 0);
+        let recv_fd = unsafe { std::os::fd::OwnedFd::from_raw_fd(pair[1]) };
+
+        // Do NOT tune buffers so small 4096B RCVBUF genuinely overflows on packet #3..#10.
+        let dgram = fp_tun::AsyncDgramFd::new(pair[0], 1380, false).unwrap();
+        let framed = dgram.into_framed(true);
+        let (tx, rx) = mpsc::channel::<Vec<u8>>(32);
+        let writer = tokio::spawn(crate::run_tun_writer(framed, rx));
+
+        let drops_before = fp_tun::enobufs_drop_count();
+        for seq in 1u8..=10 {
+            let mut pkt = vec![seq; 1380];
+            pkt[0] = 0x45;
+            pkt[2..4].copy_from_slice(&(1380u16).to_be_bytes());
+            tx.send(pkt).await.unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let drops_after = fp_tun::enobufs_drop_count();
+        assert!(
+            drops_after > drops_before,
+            "negative control MUST trigger real Darwin ENOBUFS (before={drops_before}, after={drops_after})"
+        );
+        assert!(!writer.is_finished(), "tun_writer must NOT exit on ENOBUFS");
+
+        // Drain the paused receiver, then send packet #11 and verify clean uncorrupted delivery.
+        let mut buf = vec![0u8; 4096];
+        while unsafe { libc::recv(recv_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) } > 0 {}
+
+        let mut pkt11 = vec![0xab; 1380];
+        pkt11[0] = 0x45;
+        pkt11[2..4].copy_from_slice(&(1380u16).to_be_bytes());
+        pkt11[8..16].copy_from_slice(b"PKT11-OK");
+        tx.send(pkt11.clone()).await.unwrap();
+
+        let mut received = None;
+        for _ in 0..50 {
+            let n = unsafe { libc::recv(recv_fd.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len(), 0) };
+            if n > 0 {
+                received = Some(buf[..n as usize].to_vec());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let frame = received.expect("packet #11 must deliver immediately once receiver resumes");
+        assert_eq!(frame.len(), 4 + pkt11.len());
+        assert_eq!(&frame[4..], pkt11.as_slice());
+
+        drop(tx);
+        let _ = tokio::time::timeout(Duration::from_secs(2), writer).await.unwrap().unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate4_unreachable_control_emits_sanitized_retry_diagnostics_and_closes_tun_fd() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+
+        // Grab an unused loopback port so connections immediately fail (simulating unreachable control).
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed_addr = probe.local_addr().unwrap();
+        drop(probe);
+
+        let (owned, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+
+        let (priv_hex, _) = crate::config::keypair().unwrap();
+        let cfg = json!({
+            "private_key": priv_hex,
+            "device_id": "dev-diag",
+            "control_server": format!("http://{closed_addr}"),
+            "auth_token": "super_secret_token_999",
+            "listen_port": 0,
+            "tun_name": "fp-diag",
+            "prefix_len": 32,
+            "bootstrap_timeout_secs": 2
+        })
+        .to_string();
+
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let captured_cb = captured.clone();
+        let stats_cb: StatsFn = Arc::new(move |raw| {
+            if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                captured_cb.lock().push(v);
+            }
+        });
+
+        let err = crate::run_embedded_with_callbacks(&cfg, owned.into_raw_fd(), None, None, Some(stats_cb))
+            .await
+            .expect_err("unreachable control must time out cleanly when bootstrap_timeout_secs is set");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+
+        let events = captured.lock().clone();
+        assert!(!events.is_empty(), "expected at least one retry diagnostic stats payload");
+        assert_eq!(events[0]["bootstrapStatus"], "retrying");
+        assert!(events[0]["retryAttempt"].as_u64().unwrap_or(0) >= 1);
+        let msg = events[0]["lastControlError"].as_str().unwrap_or("");
+        assert!(msg.contains("Control server unreachable"), "unexpected diagnostic: {msg}");
+        assert!(!msg.contains("super_secret_token_999"), "diagnostic leaked auth_token");
+
+        // Verify tun_fd was cleanly closed on timeout (EOF on peer end).
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "tun_fd must not leak on bootstrap timeout");
     }
 
     #[tokio::test]

@@ -22,7 +22,7 @@ use crate::platform::create;
 #[cfg(not(target_os = "windows"))]
 pub mod device;
 #[cfg(not(target_os = "windows"))]
-pub use self::device::{AsyncDevice, AsyncQueue};
+pub use self::device::{AsyncDevice, AsyncDgramFd, AsyncQueue, enobufs_drop_count, handle_dgram_write_result};
 
 #[cfg(target_os = "windows")]
 mod win;

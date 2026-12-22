@@ -470,7 +470,8 @@ pub(crate) fn parse_peers(conf: &serde_json::Value) -> Vec<PeerInfo> {
                         .map(|e| {
                             e.iter()
                                 .filter_map(|x| x.as_str())
-                                .filter_map(|s| s.parse().ok())
+                                .filter_map(|s| s.parse::<SocketAddr>().ok())
+                                .filter(|addr| addr.port() != 0)
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -932,6 +933,21 @@ mod tests {
                 assert_eq!(relay_transport_matches(true, advertised, has_bond, false, true), has_bond);
             }
         }
+    }
+
+    #[test]
+    fn gate2_parse_peers_drops_zero_port_endpoints() {
+        let conf = serde_json::json!({
+            "peers": [{
+                "name": "ios-peer",
+                "wg_public_key": "11".repeat(32),
+                "allowed_ips": ["100.72.16.106/32"],
+                "endpoints": ["192.168.5.117:0", "203.0.113.9:60042", "[fd00::1]:0"]
+            }]
+        });
+        let peers = parse_peers(&conf);
+        assert_eq!(peers.len(), 1);
+        assert_eq!(peers[0].candidates, vec!["203.0.113.9:60042".parse::<SocketAddr>().unwrap()]);
     }
 
     fn peer(pk: u8, exit: bool, endpoints: &[&str], allowed: &[&str]) -> PeerInfo {

@@ -215,6 +215,9 @@ pub(crate) async fn tcp_direct_manager(
                     if conn_tx.is_closed() || in_tx.is_closed() {
                         return;
                     }
+                    if cand.port() == 0 {
+                        continue;
+                    }
                     // Protect-before-connect (mobile): the direct egress socket must
                     // leave on the real interface, not loop into the tun.
                     let dial = tokio::time::timeout(Duration::from_secs(4), fp_transport::connect_tcp(*cand)).await;

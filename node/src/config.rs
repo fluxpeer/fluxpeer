@@ -58,6 +58,11 @@ pub(crate) struct Config {
     /// Force all wg traffic through the relay (skip direct/disco).
     #[serde(default)]
     pub(crate) force_relay: bool,
+    /// Optional bounded timeout (seconds) for initial control-plane bootstrap.
+    /// Used by iOS NetworkExtension so unreachable control servers surface an
+    /// explicit error instead of stalling until the OS launch watchdog fires.
+    #[serde(default)]
+    pub(crate) bootstrap_timeout_secs: Option<u64>,
     /// LOCAL wg settings the device sets for itself (desktop "Settings" edits),
     /// overriding what the control-server distributes. No admin needed.
     #[serde(default)]

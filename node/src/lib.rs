@@ -156,36 +156,80 @@ fn relay_candidates_with_tls(
         })
         .collect()
 }
-async fn bootstrap_directory_with<F, Fut>(cfg: &Config, mut fetch: F) -> std::io::Result<(Vec<control::RelayDir>, Vec<RelayTarget>, bool)>
+#[cfg(test)]
+async fn bootstrap_directory_with<F, Fut>(cfg: &Config, fetch: F) -> std::io::Result<(Vec<control::RelayDir>, Vec<RelayTarget>, bool)>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<Vec<control::RelayDir>>> {
+    bootstrap_directory_with_observer(cfg, fetch, |_, _| {}).await
+}
+
+async fn bootstrap_directory_with_observer<F, Fut, O>(
+    cfg: &Config,
+    mut fetch: F,
+    mut on_retry: O,
+) -> std::io::Result<(Vec<control::RelayDir>, Vec<RelayTarget>, bool)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<control::RelayDir>>>,
+    O: FnMut(u32, &std::io::Error),
+{
     let mut backoff = mobile::Backoff::default();
+    let mut attempt = 0u32;
     loop {
         let (directory, retry) = match fetch().await {
             Ok(directory) => { let empty = directory.is_empty(); (directory, empty) },
             Err(error) if control::terminal_control_error(&error) => return Err(error),
             Err(error) if cfg.carrier_cache.is_some() => {
+                attempt = attempt.saturating_add(1);
+                on_retry(attempt, &error);
                 statusd::record_failure(&cfg.tun_name, &error)?;
-                tracing::warn!(%error, "protected carrier bootstrap blocked; retrying with backoff");
+                tracing::warn!(attempt, %error, "protected carrier bootstrap blocked; retrying with backoff");
                 backoff.wait().await; continue;
             }
             Err(error) => {
+                if cfg.force_relay {
+                    attempt = attempt.saturating_add(1);
+                    on_retry(attempt, &error);
+                }
                 tracing::warn!(%error, "relay directory unavailable; preserving configured relay or direct connectivity");
                 (Vec::new(), true)
             }
         };
         let targets = relay_candidates(cfg, &directory);
         if !cfg.force_relay || !targets.is_empty() { return Ok((directory, targets, retry)); }
-        tracing::warn!("forced relay transport unavailable; retrying directory");
+        attempt = attempt.saturating_add(1);
+        let err = std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "forced relay transport unavailable",
+        );
+        on_retry(attempt, &err);
+        tracing::warn!(attempt, "forced relay transport unavailable; retrying directory");
         backoff.wait().await;
     }
 }
 /// All directory DNS must complete before first-use OUTPUT installation. A
 /// retained cache is already locked and restored before this function is called.
+#[cfg(test)]
 async fn bootstrap_carriers_with<F, Fut, I, Installed>(cfg: &Config, fetch: F, install: I)
     -> std::io::Result<(Vec<control::RelayDir>, Vec<RelayTarget>, bool)>
 where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<Vec<control::RelayDir>>>,
       I: FnOnce(Vec<String>) -> Installed, Installed: std::future::Future<Output = std::io::Result<()>> {
-    let result = bootstrap_directory_with(cfg, fetch).await?;
+    bootstrap_carriers_with_observer(cfg, fetch, install, |_, _| {}).await
+}
+
+async fn bootstrap_carriers_with_observer<F, Fut, I, Installed, O>(
+    cfg: &Config,
+    fetch: F,
+    install: I,
+    on_retry: O,
+) -> std::io::Result<(Vec<control::RelayDir>, Vec<RelayTarget>, bool)>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = std::io::Result<Vec<control::RelayDir>>>,
+    I: FnOnce(Vec<String>) -> Installed,
+    Installed: std::future::Future<Output = std::io::Result<()>>,
+    O: FnMut(u32, &std::io::Error),
+{
+    let result = bootstrap_directory_with_observer(cfg, fetch, on_retry).await?;
     if let Some(cache) = &cfg.carrier_cache {
         let mut ips = cache.addresses();
         if let Some(dns) = &cfg.carrier_dns { ips.extend(dns.addresses.read().iter().map(ToString::to_string)); }
@@ -1198,10 +1242,13 @@ impl Reconciler {
 
     async fn add_peer(&mut self, pi: control::PeerInfo) -> ApplyResult {
         let wid = self.ordinal % self.n;
+        let local_ip = self.roam.as_ref().and_then(|r| r.last_local_ipv4);
+        let prefer_relay_init = peer::should_start_via_relay(local_ip, &pi.candidates, self.relay_available);
         self.send_worker(wid, worker::WorkerMsg::AddPeer {
             name: pi.name.clone(),
             pubkey: pi.pubkey, candidates: pi.candidates.clone(), allowed_ips: pi.allowed_ips.clone(),
             initiator: self.own_pub.as_bytes() < &pi.pubkey,
+            prefer_relay_init,
         }).await?;
         self.route_add(&pi);
         self.known.insert(pi.pubkey, (wid, pi.candidates, pi.allowed_ips));
@@ -1272,6 +1319,66 @@ fn bind_reuse_udp(port: u16) -> std::io::Result<UdpSocket> {
 /// Only treat a genuinely closed socket descriptor as fatal for the UDP reader;
 /// interface handoffs (Wi-Fi → hotspot) can produce transient OS errors such as
 /// ENETDOWN / ENETRESET / ECONNRESET that should not terminate UDP reception.
+fn is_transient_tun_write_error(error: &std::io::Error) -> bool {
+    if error.kind() == std::io::ErrorKind::WouldBlock {
+        return true;
+    }
+    #[cfg(unix)]
+    {
+        error.raw_os_error() == Some(libc::ENOBUFS)
+    }
+    #[cfg(not(unix))]
+    {
+        false
+    }
+}
+
+/// Sole writer of the framed TUN sink. Transient `ENOBUFS` / `WouldBlock` errors
+/// (such as Darwin `AF_UNIX` `SOCK_DGRAM` bursts) are treated as best-effort
+/// tail-drops so the writer task never exits and blackholes downstream traffic.
+pub(crate) async fn run_tun_writer<S>(
+    mut tun_tx: S,
+    mut tun_out_rx: mpsc::Receiver<Vec<u8>>,
+) -> u64
+where
+    S: futures::Sink<TunPacket, Error = std::io::Error> + Unpin,
+{
+    let mut written: u64 = 0;
+    let mut transient_drops: u64 = 0;
+    while let Some(pkt) = tun_out_rx.recv().await {
+        let pkt_len = pkt.len();
+        match tun_tx.send(TunPacket::new(pkt)).await {
+            Ok(()) => {
+                written += 1;
+            }
+            Err(e) if is_transient_tun_write_error(&e) => {
+                transient_drops += 1;
+                if transient_drops == 1 || transient_drops.is_multiple_of(128) {
+                    tracing::warn!(
+                        error = %e,
+                        written,
+                        transient_drops,
+                        plaintext_len = pkt_len,
+                        "transient tun fd write overflow; dropping packet and keeping writer alive"
+                    );
+                }
+            }
+            Err(e) => {
+                tracing::error!(
+                    error = %e,
+                    written,
+                    transient_drops,
+                    plaintext_len = pkt_len,
+                    "tun fd write failed; writer exiting"
+                );
+                break;
+            }
+        }
+    }
+    tracing::warn!(written, transient_drops, "tun writer task exited");
+    written
+}
+
 fn is_fatal_udp_recv_error(error: &std::io::Error) -> bool {
     #[cfg(unix)]
     {
@@ -1476,6 +1583,9 @@ async fn run_with(
     // the engine. Arc so the data plane can later share one socket across per-core
     // worker tasks (multicore sharding); `&udp` still deref-coerces to `&UdpSocket`.
     let udp = Arc::new(bind_reuse_udp(cfg.listen_port)?);
+    // Always resolve the actual OS-assigned port (especially when cfg.listen_port == 0
+    // on iOS) so LAN endpoints, STUN refreshes, and roam updates never advertise `:0`.
+    let actual_udp_port = udp.local_addr()?.port();
     // Mobile: exclude our egress socket from the VPN (else wg packets loop into the
     // tun). No-op on desktop/server (protect = None). Relay/tcp-direct sockets are
     // protected the same way where they're opened (see relay/tcp_direct).
@@ -1483,59 +1593,123 @@ async fn run_with(
     if let Some(p) = &protect {
         use std::os::fd::AsRawFd;
         p(udp.as_raw_fd());
-        tracing::info!("protected egress udp socket from VPN");
+        tracing::info!(port = actual_udp_port, "protected egress udp socket from VPN");
     }
 
-    // Pull the relay directory from coordination. Local cfg fields, if set, still
-    // override it — so a node needs zero relay/STUN config in the common case.
-    let guard = kill_switch.clone(); let tun = cfg.tun_name.clone(); let gate = shutdown.clone();
-    let (relays_dir, relay_targets, _refresh_directory) = bootstrap_carriers_with(&cfg, || fetch_relays(&cfg), move |ips| async move {
-        apply::blocking(move || {
-            let stopped = gate.lock();
-            if *stopped { return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "node stopped during carrier bootstrap").into()); }
-            if let Some(guard) = guard { guard.lock().sync(&tun, &ips, true)?; }
-            Ok(())
-        }).await.map_err(std::io::Error::from)
-    }).await?;
-    let eff_stun = cfg.resolved_stun.or_else(|| cfg.stun_server.as_deref().and_then(|s| s.parse().ok()))
-        .or_else(|| relays_dir.iter().find_map(|d| d.stun));
-    if !relays_dir.is_empty() {
-        tracing::info!(relays = relays_dir.len(), candidates = relay_targets.len(), stun = ?eff_stun, "relay directory from control-server");
-    }
-
-    // Advertised endpoints: explicit, else STUN reflexive (public, NAT-traversable)
-    // + local IPv4 (for same-LAN peers). Disco probes all of them.
-    let probe_control_host = cfg
-        .carrier_dns
-        .as_ref()
-        .and_then(|dns| dns.addresses.read().first().map(ToString::to_string))
-        .map(Ok)
-        .unwrap_or_else(|| url_host(&cfg.control_server))?;
-    // The OS resolver may block; keep it off the cancellable engine future.
-    let startup_local_ip = tokio::task::spawn_blocking(move || local_ipv4_toward(&probe_control_host))
-        .await
-        .map_err(std::io::Error::other)?;
-    let advertise: Vec<String> = if !cfg.advertise.is_empty() {
-        cfg.advertise.clone()
-    } else {
-        let mut a = Vec::new();
-        if let Some(stun) = eff_stun
-            && let Some(reflexive) = stun_query(&udp, stun).await
-        {
-            tracing::info!(%reflexive, "STUN: learned reflexive (public) address");
-            a.push(reflexive.to_string());
+    let last_bootstrap_err: Arc<parking_lot::Mutex<Option<String>>> = Arc::default();
+    let report_bootstrap_retry = {
+        let stats = stats.clone();
+        let last_err = last_bootstrap_err.clone();
+        move |attempt: u32, error: &std::io::Error| {
+            let payload = mobile::bootstrap_stats_json(attempt, error);
+            if let Some(msg) = payload["lastControlError"].as_str() {
+                *last_err.lock() = Some(msg.to_string());
+            }
+            if let Some(cb) = &stats {
+                cb(&payload.to_string());
+            }
         }
-        if let Some(ip) = startup_local_ip {
-            a.push(format!("{ip}:{}", cfg.listen_port));
-        }
-        a
     };
 
-    let (r, init_epoch) = mobile::retry_control(true, || async {
-        let result = resolve_from_control(&cfg, &advertise).await;
-        if let Err(error) = &result && carriers::is_blocked(error) { statusd::record_failure(&cfg.tun_name, error)?; }
-        result
-    }).await?;
+    let bootstrap_fut = async {
+        // Pull the relay directory from coordination. Local cfg fields, if set, still
+        // override it — so a node needs zero relay/STUN config in the common case.
+        let guard = kill_switch.clone();
+        let tun = cfg.tun_name.clone();
+        let gate = shutdown.clone();
+        let dir_retry = report_bootstrap_retry.clone();
+        let (relays_dir, relay_targets, _refresh_directory) = bootstrap_carriers_with_observer(
+            &cfg,
+            || fetch_relays(&cfg),
+            move |ips| async move {
+                apply::blocking(move || {
+                    let stopped = gate.lock();
+                    if *stopped {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::Interrupted,
+                            "node stopped during carrier bootstrap",
+                        )
+                        .into());
+                    }
+                    if let Some(guard) = guard {
+                        guard.lock().sync(&tun, &ips, true)?;
+                    }
+                    Ok(())
+                })
+                .await
+                .map_err(std::io::Error::from)
+            },
+            dir_retry,
+        )
+        .await?;
+        let eff_stun = cfg
+            .resolved_stun
+            .or_else(|| cfg.stun_server.as_deref().and_then(|s| s.parse().ok()))
+            .or_else(|| relays_dir.iter().find_map(|d| d.stun));
+        if !relays_dir.is_empty() {
+            tracing::info!(
+                relays = relays_dir.len(),
+                candidates = relay_targets.len(),
+                stun = ?eff_stun,
+                "relay directory from control-server"
+            );
+        }
+
+        // Advertised endpoints: explicit, else STUN reflexive (public, NAT-traversable)
+        // + local IPv4 (for same-LAN peers). Disco probes all of them.
+        let probe_control_host = cfg
+            .carrier_dns
+            .as_ref()
+            .and_then(|dns| dns.addresses.read().first().map(ToString::to_string))
+            .map(Ok)
+            .unwrap_or_else(|| url_host(&cfg.control_server))?;
+        // The OS resolver may block; keep it off the cancellable engine future.
+        let startup_local_ip = tokio::task::spawn_blocking(move || local_ipv4_toward(&probe_control_host))
+            .await
+            .map_err(std::io::Error::other)?;
+        let advertise: Vec<String> = if !cfg.advertise.is_empty() {
+            cfg.advertise.clone()
+        } else {
+            let mut a = Vec::new();
+            if let Some(stun) = eff_stun
+                && let Some(reflexive) = stun_query(&udp, stun).await
+            {
+                tracing::info!(%reflexive, "STUN: learned reflexive (public) address");
+                a.push(reflexive.to_string());
+            }
+            if let Some(ip) = startup_local_ip {
+                a.push(format!("{ip}:{actual_udp_port}"));
+            }
+            a
+        };
+
+        let ctrl_retry = report_bootstrap_retry.clone();
+        let (r, init_epoch) = mobile::retry_control_with_observer(true, ctrl_retry, || async {
+            let result = resolve_from_control(&cfg, &advertise).await;
+            if let Err(error) = &result && carriers::is_blocked(error) {
+                statusd::record_failure(&cfg.tun_name, error)?;
+            }
+            result
+        })
+        .await?;
+        Ok::<_, std::io::Error>((relays_dir, relay_targets, eff_stun, startup_local_ip, r, init_epoch))
+    };
+
+    let (relays_dir, relay_targets, eff_stun, startup_local_ip, r, init_epoch) =
+        if let Some(secs) = cfg.bootstrap_timeout_secs.filter(|&s| s > 0) {
+            match tokio::time::timeout(Duration::from_secs(secs), bootstrap_fut).await {
+                Ok(res) => res?,
+                Err(_) => {
+                    let detail = last_bootstrap_err
+                        .lock()
+                        .clone()
+                        .unwrap_or_else(|| format!("Control server unreachable after {secs}s"));
+                    return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, detail));
+                }
+            }
+        } else {
+            bootstrap_fut.await?
+        };
     let mut platform = mobile::Reporter::new(r.platform.clone(), routes);
 
     // AD-2 (consumer exit contract): split-tunnel BY DEFAULT — strip every
@@ -1656,7 +1830,7 @@ async fn run_with(
     let (roam_tx, roam_rx) = tokio::sync::watch::channel(0u64);
     let stun_replies = Arc::new(control::StunRefresh::default());
     let local_advertise: Vec<String> = startup_local_ip
-        .map(|ip| format!("{ip}:{}", cfg.listen_port))
+        .map(|ip| format!("{ip}:{actual_udp_port}"))
         .into_iter()
         .collect();
     let directory = Some({
@@ -1705,10 +1879,19 @@ async fn run_with(
         let targets: Vec<([u8; 32], Vec<SocketAddr>)> = peers
             .iter()
             .filter(|p| own_pub.as_bytes() < &p.pubkey)
-            .map(|p| (p.pubkey, p.candidates.clone()))
+            .map(|p| {
+                let dialable: Vec<SocketAddr> = p
+                    .candidates
+                    .iter()
+                    .copied()
+                    .filter(|c| c.port() != 0 && !peer::is_cross_subnet_lan_candidate(startup_local_ip, *c))
+                    .collect();
+                (p.pubkey, dialable)
+            })
+            .filter(|(_, cands)| !cands.is_empty())
             .collect();
         tasks.spawn(tcp_direct_manager(
-            cfg.listen_port,
+            actual_udp_port,
             *own_pub.as_bytes(),
             targets,
             tcp_in_tx,
@@ -1750,6 +1933,10 @@ async fn run_with(
         status_reg.write().insert(pi.pubkey, stat.clone());
         allowed = allowed.with_peer(pi.pubkey, wid, &pi.allowed_ips);
         let mut peer = Peer::fresh(pi.pubkey, pi.candidates, cfg.force_relay, stat, &own_priv);
+        if !cfg.force_relay && peer::should_start_via_relay(startup_local_ip, &peer.candidates, relay_available) {
+            peer.prefer_relay = true;
+            peer.direct_addr = None;
+        }
         peer.pq_public_key = pi.pq_public_key;
         peer.disco_routes = disco_routes.clone();
         if !cfg.force_relay && let Some(ping) = peer.disco_ping(own_pub.as_bytes()) {
@@ -1788,7 +1975,7 @@ async fn run_with(
     let peer_to_wid = Arc::new(parking_lot::RwLock::new(peer_to_wid));
     let cand_to_wid = Arc::new(parking_lot::RwLock::new(cand_to_wid));
     let allowed = Arc::new(arc_swap::ArcSwap::from_pointee(allowed));
-    let (tun_out_tx, mut tun_out_rx) = mpsc::channel::<Vec<u8>>(4096);
+    let (tun_out_tx, tun_out_rx) = mpsc::channel::<Vec<u8>>(4096);
     let mut wtxs: Vec<mpsc::Sender<worker::WorkerMsg>> = Vec::with_capacity(n);
     let mut wrxs: Vec<mpsc::Receiver<worker::WorkerMsg>> = Vec::with_capacity(n);
     for _ in 0..n {
@@ -1801,25 +1988,7 @@ async fn run_with(
     let tun_writer = tun_tx.clone();
     tasks.spawn(async move {
         let mut tun_tx = tun_writer.lock().await;
-        let mut written: u64 = 0;
-        while let Some(pkt) = tun_out_rx.recv().await {
-            let pkt_len = pkt.len();
-            match tun_tx.send(TunPacket::new(pkt)).await {
-                Ok(()) => {
-                    written += 1;
-                }
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        written,
-                        plaintext_len = pkt_len,
-                        "tun fd write failed; writer exiting"
-                    );
-                    break;
-                }
-            }
-        }
-        tracing::warn!(written, "tun writer task exited");
+        run_tun_writer(&mut *tun_tx, tun_out_rx).await;
     });
     // TUN reader: egress IP packet → owning peer/worker by allowed_ips.
     {
@@ -1984,7 +2153,7 @@ async fn run_with(
         hex::encode(own_priv.to_bytes()),
         hex::encode(own_pub.as_bytes()),
         cfg.tun_name.clone(),
-        cfg.listen_port,
+        actual_udp_port,
         r.own_addr,
         statusd::Identity { device_id: cfg.device_id.clone(), control: cfg.control_server.clone() },
     ));
@@ -2043,7 +2212,7 @@ async fn run_with(
             relay_available,
             directory,
             roam: Some(RoamTracker {
-                listen_port: cfg.listen_port,
+                listen_port: actual_udp_port,
                 last_local_ipv4: startup_local_ip,
                 roam_tx,
             }),
@@ -3115,6 +3284,94 @@ mod lifecycle_tests {
         assert_eq!(auto_targets.len(), 1);
         assert_eq!(auto_targets[0].addr, plain_addr);
         assert!(!auto_targets[0].bond);
+    }
+
+    #[tokio::test]
+    async fn gate2_listen_port_zero_resolves_real_bound_port_across_startup_and_roam() {
+        let udp = Arc::new(bind_reuse_udp(0).unwrap());
+        let actual_port = udp.local_addr().unwrap().port();
+        assert!(actual_port > 0, "OS must assign a non-zero UDP port for listen_port=0");
+
+        let startup_ip = Ipv4Addr::new(192, 168, 5, 117);
+        let initial_adv = format!("{startup_ip}:{actual_port}");
+        assert!(!initial_adv.ends_with(":0"));
+
+        let (roam_tx, _roam_rx) = tokio::sync::watch::channel(0u64);
+        let (_targets_tx, _targets_rx) = tokio::sync::watch::channel(Vec::<RelayTarget>::new());
+        let cfg: Config = serde_json::from_value(serde_json::json!({
+            "private_key": "00".repeat(32),
+            "device_id": "dev-ios",
+            "control_server": "http://127.0.0.1:1",
+            "listen_port": 0,
+            "tun_name": "fp0",
+            "prefix_len": 32
+        }))
+        .unwrap();
+        let mut dir = DirectoryRefresh::new(cfg.clone(), _targets_tx);
+        dir.stun = Some((udp.clone(), Arc::new(control::StunRefresh::default()), vec![initial_adv]));
+
+        let own_priv = StaticSecret::from([0x11; 32]);
+        let own_pub = PublicKey::from(&own_priv);
+        let host = Arc::new(HostEffects {
+            membership_iface: "fp0".into(),
+            tun_name: "fp0".into(),
+            own_cidr: "100.72.16.106/32".into(),
+            control_host: "127.0.0.1".into(),
+            relay_ips: parking_lot::Mutex::new(vec![]),
+            kill_switch: None,
+            carrier_dns: None,
+            carrier_cache: None,
+            exclude_routes: vec![],
+            dns_override: parking_lot::Mutex::new(vec![]),
+            local_dns: vec![],
+            local_mtu: None,
+            initial_mtu: None,
+            exit_state: Arc::default(),
+            exit_progress: Arc::default(),
+            nat_state: Arc::default(),
+            provider: ProviderPolicy::from_config(&cfg, true),
+            manage_host_routes: false,
+            shutdown: Arc::default(),
+            runtime: parking_lot::Mutex::new(HostRuntime::default()),
+            probe: None,
+        });
+
+        let mut rec = Reconciler {
+            platform: mobile::Reporter::default(),
+            terminal_control: None,
+            client: control::mk_client(&cfg),
+            device_id: "dev-ios".into(),
+            n: 1,
+            own_pub,
+            peer_to_wid: Arc::default(),
+            cand_to_wid: Arc::default(),
+            allowed: Arc::new(arc_swap::ArcSwap::from_pointee(worker::RouteTable::default())),
+            status_reg: status::registry(),
+            wtxs: vec![],
+            known: std::collections::HashMap::new(),
+            desired_epoch: 0,
+            apply_status: Arc::default(),
+            ordinal: 0,
+            use_exit: None,
+            relay_available: true,
+            directory: Some(dir),
+            roam: Some(RoamTracker {
+                listen_port: actual_port,
+                last_local_ipv4: Some(startup_ip),
+                roam_tx,
+            }),
+            desired: vec![],
+            pending: None,
+            self_exit: false,
+            host,
+            security_coord: security::PolicyCoordinator::new("boot", Default::default()),
+        };
+
+        let roamed_ip = Ipv4Addr::new(192, 168, 15, 57);
+        rec.handle_local_ip_probe(Some(roamed_ip)).await;
+        let advertised = &rec.directory.as_ref().unwrap().stun.as_ref().unwrap().2;
+        assert_eq!(advertised, &vec![format!("{roamed_ip}:{actual_port}")]);
+        assert!(advertised.iter().all(|ep| !ep.ends_with(":0")));
     }
 
 }

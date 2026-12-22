@@ -120,6 +120,7 @@ pub(crate) enum WorkerMsg {
         candidates: Vec<SocketAddr>,
         allowed_ips: Vec<String>,
         initiator: bool,
+        prefer_relay_init: bool,
     },
     /// Reconcile (REVOKE-1): a peer was REVOKED/removed — drop its session so it can
     /// no longer send (we stop keepalives/data) or receive (no session → decrypt
@@ -400,9 +401,10 @@ impl WorkerState {
                 candidates,
                 allowed_ips,
                 initiator,
+                prefer_relay_init,
             } => {
                 gso.flush(&self.udp).await;
-                self.on_add_peer(name, pubkey, candidates, allowed_ips, initiator).await;
+                self.on_add_peer(name, pubkey, candidates, allowed_ips, initiator, prefer_relay_init).await;
             }
             WorkerMsg::RemovePeer(pk) => self.on_remove_peer(pk),
             WorkerMsg::UpdateCandidates { pubkey, candidates } => {
@@ -880,6 +882,7 @@ impl WorkerState {
         candidates: Vec<SocketAddr>,
         allowed_ips: Vec<String>,
         initiator: bool,
+        prefer_relay_init: bool,
     ) {
         if self.peers.iter().any(|p| p.pubkey == pubkey) {
             return; // already have it (idempotent re-add)
@@ -888,6 +891,10 @@ impl WorkerState {
         stat.set_name(name);
         self.status.write().insert(pubkey, stat.clone());
         let mut peer = Peer::fresh(pubkey, candidates, self.force_relay, stat, &self.own_priv);
+        if !self.force_relay && prefer_relay_init {
+            peer.prefer_relay = true;
+            peer.direct_addr = None;
+        }
         peer.disco_routes = self.disco_routes.clone();
         if !self.force_relay && let Some(ping) = peer.disco_ping(self.own_pub.as_bytes()) {
             for c in &peer.candidates {
@@ -2478,6 +2485,163 @@ mod tests {
         state_a.on_udp_in(addr_b, &enc_ba, &mut dbuf).await;
         assert!(tun_a_rx.try_recv().is_err(), "blocked worker must deliver 0 inbound TUN packets");
         assert!(tun_b_rx.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn gate3_cross_subnet_rfc1918_handshakes_via_relay_immediately_and_upgrades_on_disco_pong() {
+        let local_wifi = std::net::Ipv4Addr::new(192, 168, 5, 117);
+        let foreign_lan: SocketAddr = "192.168.31.50:41820".parse().unwrap();
+        let same_lan: SocketAddr = "192.168.5.50:41820".parse().unwrap();
+        let public_ep: SocketAddr = "203.0.113.50:41820".parse().unwrap();
+
+        assert!(crate::peer::should_start_via_relay(Some(local_wifi), &[foreign_lan], true));
+        assert!(!crate::peer::should_start_via_relay(Some(local_wifi), &[same_lan], true));
+        assert!(!crate::peer::should_start_via_relay(Some(local_wifi), &[foreign_lan, public_ep], true));
+        assert!(!crate::peer::should_start_via_relay(Some(local_wifi), &[foreign_lan], false));
+
+        // Spin up a real RelayServer on loopback.
+        let relay_priv = StaticSecret::from([0x71; 32]);
+        let relay_pub = PublicKey::from(&relay_priv);
+        let server = Arc::new(fluxpeer_relay_server::server::RelayServer::new(
+            fluxpeer_relay_server::server::Config::default(),
+            Arc::new(fluxpeer_relay_server::server::AllowAll::default()),
+            relay_priv,
+        ));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let relay_addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(server.clone().serve(listener));
+
+        let (a_priv, b_priv) = ordered_keys(0x41, 0x42);
+        let a_pub = PublicKey::from(&a_priv);
+        let b_pub = PublicKey::from(&b_priv);
+
+        let target = crate::relay::RelayTarget {
+            addr: relay_addr,
+            anytls: false,
+            bond: false,
+            bond_links: None,
+            node_id: "gate3-relay".into(),
+            public_key: Some(*relay_pub.as_bytes()),
+            tls_profile: None,
+        };
+        let spawn_client = |priv_key: StaticSecret, t: crate::relay::RelayTarget| {
+            let (tx, rx) = tokio::sync::watch::channel(vec![t]);
+            let (out_tx, out_rx) = mpsc::channel(64);
+            let (in_tx, in_rx) = mpsc::channel(64);
+            let relay_out = RelayOut::new(out_tx, rx.clone());
+            let task = tokio::spawn(crate::relay::relay_supervisor_with_roam(
+                rx, priv_key, out_rx, in_tx, None, None, None,
+            ));
+            (relay_out, in_rx, tx, task)
+        };
+        let (a_relay_out, mut a_relay_in, _a_keep, a_sup) = spawn_client(a_priv.clone(), target.clone());
+        let (b_relay_out, mut b_relay_in, _b_keep, b_sup) = spawn_client(b_priv.clone(), target);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while !(server.hub().connected(a_pub.as_bytes()) && server.hub().connected(b_pub.as_bytes())) {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let udp_a = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let udp_b = Arc::new(UdpSocket::bind("127.0.0.1:0").await.unwrap());
+        let routable_b = udp_b.local_addr().unwrap();
+
+        let mut peer_b = Peer::fresh(*b_pub.as_bytes(), vec![foreign_lan], false, PeerStat::new(vec!["100.72.16.2/32".into()]), &a_priv);
+        // Apply BUG-IOS-03 initial cross-subnet RFC1918 relay start.
+        assert!(crate::peer::should_start_via_relay(Some(local_wifi), &peer_b.candidates, true));
+        peer_b.prefer_relay = true;
+        peer_b.direct_addr = None;
+
+        let init = peer_b.raw.init_handshake(a_priv.clone(), b_pub).unwrap();
+        let init_idx = le_u32(&init, 4).unwrap();
+        send_to_peer(&udp_a, &peer_b, false, &Some(a_relay_out.clone()), &init).await;
+
+        let (tun_a_tx, _tun_a_rx) = mpsc::channel(8);
+        let (tun_b_tx, mut tun_b_rx) = mpsc::channel(8);
+        let mut state_a = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer_b],
+            index_map: IndexTable::new(HashMap::from([(init_idx, *b_pub.as_bytes())]), Arc::default(), 0),
+            udp: udp_a.clone(),
+            relay_out: Some(a_relay_out),
+            own_priv: a_priv.clone(),
+            own_pub: a_pub,
+            force_relay: false,
+            tun_out: tun_a_tx,
+            status: Arc::default(),
+            allowed: Arc::new(arc_swap::ArcSwap::from_pointee(
+                RouteTable::default().with_peer(*b_pub.as_bytes(), 0, &["100.72.16.2/32".into()]),
+            )),
+        };
+        let peer_a = Peer::fresh(*a_pub.as_bytes(), vec![], false, PeerStat::new(vec!["100.72.16.1/32".into()]), &b_priv);
+        let mut state_b = WorkerState {
+            disco_routes: Default::default(),
+            peers: vec![peer_a],
+            index_map: IndexTable::new(HashMap::new(), Arc::default(), 0),
+            udp: udp_b.clone(),
+            relay_out: Some(b_relay_out),
+            own_priv: b_priv,
+            own_pub: b_pub,
+            force_relay: false,
+            tun_out: tun_b_tx,
+            status: Arc::default(),
+            allowed: Arc::new(arc_swap::ArcSwap::from_pointee(
+                RouteTable::default().with_peer(*a_pub.as_bytes(), 0, &["100.72.16.1/32".into()]),
+            )),
+        };
+
+        // Zero ticks waited: handshake completes over relay in < 1s.
+        let mut wire = [0u8; 2048];
+        tokio::time::timeout(Duration::from_secs(1), async {
+            while !state_a.peers[0].handshaked || !state_b.peers[0].handshaked {
+                tokio::select! {
+                    Some((src, bytes)) = b_relay_in.recv() => state_b.on_relay_in(src, &bytes, &mut wire).await,
+                    Some((src, bytes)) = a_relay_in.recv() => state_a.on_relay_in(src, &bytes, &mut wire).await,
+                }
+            }
+        })
+        .await
+        .expect("cross-subnet RFC1918 peer must handshake via relay in < 1s without waiting 6 ticks");
+
+        let mut gso = crate::gso::GsoBatch::new();
+        let mut pkt = v4_pkt([100, 72, 16, 2]);
+        pkt[2..4].copy_from_slice(&20u16.to_be_bytes());
+        pkt[12..16].copy_from_slice(&[100, 72, 16, 1]);
+        state_a.on_tun_egress(*b_pub.as_bytes(), &pkt, &mut wire, &mut gso).await;
+        let delivered = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                if let Ok(p) = tun_b_rx.try_recv() { return p; }
+                let (src, bytes) = b_relay_in.recv().await.unwrap();
+                state_b.on_relay_in(src, &bytes, &mut wire).await;
+            }
+        })
+        .await
+        .expect("first data packet must flow immediately via relay");
+        assert_eq!(delivered, pkt);
+
+        // Counterexample / L3-routable upgrade: a validly signed Disco::Pong upgrades relay -> udp-direct.
+        let ping = state_a.peers[0]
+            .disco_ping_to(a_pub.as_bytes(), vec![routable_b])
+            .expect("disco ping created");
+        let (fp_disco::Disco::Ping { tx_id, .. }, _) =
+            fp_disco::Disco::decode(ping.strip_prefix(crate::util::DISCO_MAGIC).unwrap()).unwrap()
+        else {
+            panic!("expected disco ping");
+        };
+        let pong = crate::util::auth_disco_dgram(
+            &state_a.peers[0].disco_key,
+            &fp_disco::Disco::Pong { tx_id, observed: udp_a.local_addr().unwrap() },
+        );
+        state_a.on_udp_in(routable_b, &pong, &mut wire).await;
+        assert!(state_a.peers[0].disco_validated);
+        assert_eq!(state_a.peers[0].direct_addr, Some(routable_b));
+        assert!(!state_a.peers[0].prefer_relay, "authenticated Disco::Pong must upgrade relay -> udp-direct");
+
+        a_sup.abort();
+        b_sup.abort();
+        server_task.abort();
     }
 
 }

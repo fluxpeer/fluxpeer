@@ -14,6 +14,7 @@
 
 use std::io;
 use std::io::{IoSlice, Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use core::pin::Pin;
 use core::task::{Context, Poll};
@@ -25,6 +26,30 @@ use tokio_util::codec::Framed;
 use crate::r#async::codec::*;
 use crate::device::Device as D;
 use crate::platform::{Device, Queue};
+
+static ENOBUFS_DROPS: AtomicU64 = AtomicU64::new(0);
+
+/// Number of datagram frames tail-dropped due to transient `ENOBUFS` on the
+/// underlying TUN / `AF_UNIX` `SOCK_DGRAM` descriptor.
+pub fn enobufs_drop_count() -> u64 {
+    ENOBUFS_DROPS.load(Ordering::Relaxed)
+}
+
+/// On Darwin/BSD `AF_UNIX` `SOCK_DGRAM` bridges (such as iOS `PacketBridge`),
+/// a full peer receive buffer returns `ENOBUFS` rather than `EAGAIN`. Tail-drop
+/// the single datagram and report `Ok(frame_len)` so `tokio_util::codec::Framed`
+/// empties its write buffer cleanly (preventing multi-frame concatenation and
+/// preventing `tun_writer` from exiting on transient bursts).
+#[inline]
+pub fn handle_dgram_write_result(res: io::Result<usize>, frame_len: usize) -> io::Result<usize> {
+    match res {
+        Err(ref e) if e.raw_os_error() == Some(libc::ENOBUFS) => {
+            ENOBUFS_DROPS.fetch_add(1, Ordering::Relaxed);
+            Ok(frame_len)
+        }
+        other => other,
+    }
+}
 
 /// An async TUN device wrapper around a TUN device.
 pub struct AsyncDevice {
@@ -78,7 +103,7 @@ impl AsyncWrite for AsyncDevice {
         loop {
             let mut guard = ready!(self.inner.poll_write_ready_mut(cx))?;
             match guard.try_io(|inner| inner.get_mut().write(buf)) {
-                Ok(res) => return Poll::Ready(res),
+                Ok(res) => return Poll::Ready(handle_dgram_write_result(res, buf.len())),
                 Err(_wb) => continue,
             }
         }
@@ -103,10 +128,11 @@ impl AsyncWrite for AsyncDevice {
         cx: &mut Context<'_>,
         bufs: &[IoSlice<'_>],
     ) -> Poll<Result<usize, io::Error>> {
+        let total: usize = bufs.iter().map(|b| b.len()).sum();
         loop {
             let mut guard = ready!(self.inner.poll_write_ready_mut(cx))?;
             match guard.try_io(|inner| inner.get_mut().write_vectored(bufs)) {
-                Ok(res) => return Poll::Ready(res),
+                Ok(res) => return Poll::Ready(handle_dgram_write_result(res, total)),
                 Err(_wb) => continue,
             }
         }
@@ -169,7 +195,73 @@ impl AsyncWrite for AsyncQueue {
         loop {
             let mut guard = ready!(self.inner.poll_write_ready_mut(cx))?;
             match guard.try_io(|inner| inner.get_mut().write(buf)) {
+                Ok(res) => return Poll::Ready(handle_dgram_write_result(res, buf.len())),
+                Err(_wb) => continue,
+            }
+        }
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        loop {
+            let mut guard = ready!(self.inner.poll_write_ready_mut(cx))?;
+            match guard.try_io(|inner| inner.get_mut().flush()) {
                 Ok(res) => return Poll::Ready(res),
+                Err(_wb) => continue,
+            }
+        }
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// Direct async wrapper for a Unix `SOCK_DGRAM` packet bridge descriptor (matching
+/// the iOS `PacketBridge` path) so Darwin host tests exercise the exact `Framed` +
+/// `TunPacketCodec` + `handle_dgram_write_result` write pipeline on real kernel sockets.
+pub struct AsyncDgramFd {
+    inner: AsyncFd<crate::platform::posix::Fd>,
+    mtu: i32,
+}
+
+impl AsyncDgramFd {
+    pub fn new(raw_fd: std::os::unix::io::RawFd, mtu: i32, tune_buffers: bool) -> io::Result<Self> {
+        let fd = crate::platform::posix::Fd::new(raw_fd).map_err(io::Error::other)?;
+        if tune_buffers {
+            crate::platform::posix::tune_dgram_socket_buffers(fd.0);
+        }
+        fd.set_nonblock()?;
+        Ok(Self {
+            inner: AsyncFd::new(fd)?,
+            mtu,
+        })
+    }
+
+    pub fn into_framed(self, pi: bool) -> Framed<Self, TunPacketCodec> {
+        let codec = TunPacketCodec::new(pi, self.mtu);
+        Framed::with_capacity(self, codec, 65539)
+    }
+}
+
+impl AsyncRead for AsyncDgramFd {
+    fn poll_read(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &mut ReadBuf) -> Poll<io::Result<()>> {
+        loop {
+            let mut guard = ready!(self.inner.poll_read_ready_mut(cx))?;
+            let rbuf = buf.initialize_unfilled();
+            match guard.try_io(|inner| inner.get_mut().read(rbuf)) {
+                Ok(res) => return Poll::Ready(res.map(|n| buf.advance(n))),
+                Err(_wb) => continue,
+            }
+        }
+    }
+}
+
+impl AsyncWrite for AsyncDgramFd {
+    fn poll_write(mut self: Pin<&mut Self>, cx: &mut Context<'_>, buf: &[u8]) -> Poll<io::Result<usize>> {
+        loop {
+            let mut guard = ready!(self.inner.poll_write_ready_mut(cx))?;
+            match guard.try_io(|inner| inner.get_mut().write(buf)) {
+                Ok(res) => return Poll::Ready(handle_dgram_write_result(res, buf.len())),
                 Err(_wb) => continue,
             }
         }

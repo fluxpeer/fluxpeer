@@ -37,6 +37,7 @@ impl Device {
             _ => return Err(Error::InvalidConfig),
         };
         let tun = Fd::new(fd).map_err(|_| io::Error::last_os_error())?;
+        posix::tune_dgram_socket_buffers(tun.0);
         let device = Device { mtu: config.mtu.unwrap_or(1500), queue: Queue { tun } };
         Ok(device)
     }

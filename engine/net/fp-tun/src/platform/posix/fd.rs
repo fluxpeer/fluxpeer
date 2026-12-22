@@ -39,6 +39,53 @@ impl Fd {
     }
 }
 
+/// Enlarge `SO_SNDBUF` / `SO_RCVBUF` on `SOCK_DGRAM` sockets (such as iOS
+/// `AF_UNIX` `SOCK_DGRAM` packet bridges) so high-MTU frames (`> 2044B`) and
+/// multi-megabyte bursts do not hit Darwin's 2 KiB / 4 KiB defaults (`EMSGSIZE`
+/// / `ENOBUFS`). Falls back smoothly across decreasing sizes if a device caps
+/// `kern.ipc.maxsockbuf`.
+pub fn tune_dgram_socket_buffers(fd: RawFd) {
+    unsafe {
+        let mut sock_type: libc::c_int = 0;
+        let mut opt_len = std::mem::size_of::<libc::c_int>() as libc::socklen_t;
+        if libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_TYPE,
+            (&mut sock_type as *mut libc::c_int).cast(),
+            &mut opt_len,
+        ) != 0
+            || sock_type != libc::SOCK_DGRAM
+        {
+            return;
+        }
+        for &size in &[1_048_576i32, 524_288, 262_144, 131_072] {
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_SNDBUF,
+                (&size as *const i32).cast(),
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            ) == 0
+            {
+                break;
+            }
+        }
+        for &size in &[4_194_304i32, 2_097_152, 1_048_576, 524_288] {
+            if libc::setsockopt(
+                fd,
+                libc::SOL_SOCKET,
+                libc::SO_RCVBUF,
+                (&size as *const i32).cast(),
+                std::mem::size_of::<i32>() as libc::socklen_t,
+            ) == 0
+            {
+                break;
+            }
+        }
+    }
+}
+
 impl Read for Fd {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
         unsafe {

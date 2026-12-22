@@ -169,6 +169,10 @@ impl Peer {
         self.disco_ping_to(own_pub, targets)
     }
     pub(crate) fn disco_ping_to(&self, own_pub: &[u8; 32], targets: Vec<SocketAddr>) -> Option<Vec<u8>> {
+        let targets: Vec<SocketAddr> = targets.into_iter().filter(|a| a.port() != 0).collect();
+        if targets.is_empty() {
+            return None;
+        }
         let tx_id = self.probes.lock().start(self.pubkey, targets, &self.disco_routes, crate::disco::now())?;
         Some(auth_disco_dgram(&self.disco_key, &Disco::Ping { tx_id, sender: *own_pub }))
     }
@@ -213,6 +217,45 @@ impl Peer {
             )
         })
     }
+}
+
+/// True for RFC1918 private or link-local IPv4 addresses that are only directly
+/// reachable inside the same LAN (or an explicitly routed enterprise intranet).
+pub(crate) fn is_private_lan_v4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_private() || ip.is_link_local()
+}
+
+/// True when `addr` is a private/link-local IPv4 candidate on a different `/24`
+/// subnet than our current local egress IPv4 (or when we have no private LAN IP,
+/// such as cellular CGNAT or a public egress interface).
+pub(crate) fn is_cross_subnet_lan_candidate(local_ip: Option<std::net::Ipv4Addr>, addr: SocketAddr) -> bool {
+    let SocketAddr::V4(v4) = addr else {
+        return false;
+    };
+    let ip = *v4.ip();
+    if !is_private_lan_v4(ip) {
+        return false;
+    }
+    match local_ip {
+        Some(local) if is_private_lan_v4(local) => local.octets()[..3] != ip.octets()[..3],
+        _ => true,
+    }
+}
+
+/// When a peer only advertises cross-subnet private RFC1918/link-local endpoints
+/// and a relay is available, start initial handshaking directly over the relay
+/// (1 RTT) instead of blackholing for 6 ticks; background Disco probes still run
+/// and seamlessly upgrade to `udp-direct` if L3 intranet routing actually reaches it.
+pub(crate) fn should_start_via_relay(
+    local_ip: Option<std::net::Ipv4Addr>,
+    candidates: &[SocketAddr],
+    relay_available: bool,
+) -> bool {
+    relay_available
+        && !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|cand| is_cross_subnet_lan_candidate(local_ip, *cand))
 }
 
 /// Send a wg packet to one peer down the ladder: UDP-direct → TCP-direct → relay.
