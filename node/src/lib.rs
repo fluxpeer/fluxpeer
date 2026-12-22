@@ -175,6 +175,7 @@ where
     let mut backoff = mobile::Backoff::default();
     let mut attempt = 0u32;
     loop {
+        let mut fetch_failed = false;
         let (directory, retry) = match fetch().await {
             Ok(directory) => { let empty = directory.is_empty(); (directory, empty) },
             Err(error) if control::terminal_control_error(&error) => return Err(error),
@@ -186,22 +187,23 @@ where
                 backoff.wait().await; continue;
             }
             Err(error) => {
-                if cfg.force_relay {
-                    attempt = attempt.saturating_add(1);
-                    on_retry(attempt, &error);
-                }
-                tracing::warn!(%error, "relay directory unavailable; preserving configured relay or direct connectivity");
+                fetch_failed = true;
+                attempt = attempt.saturating_add(1);
+                on_retry(attempt, &error);
+                tracing::warn!(attempt, %error, "relay directory unavailable; preserving configured relay or direct connectivity");
                 (Vec::new(), true)
             }
         };
         let targets = relay_candidates(cfg, &directory);
         if !cfg.force_relay || !targets.is_empty() { return Ok((directory, targets, retry)); }
-        attempt = attempt.saturating_add(1);
-        let err = std::io::Error::new(
-            std::io::ErrorKind::NotFound,
-            "forced relay transport unavailable",
-        );
-        on_retry(attempt, &err);
+        if !fetch_failed {
+            attempt = attempt.saturating_add(1);
+            let err = std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "forced relay transport unavailable",
+            );
+            on_retry(attempt, &err);
+        }
         tracing::warn!(attempt, "forced relay transport unavailable; retrying directory");
         backoff.wait().await;
     }
@@ -2557,6 +2559,26 @@ mod exit_contract_tests {
         assert_eq!(calls, 2); assert_eq!(targets.len(), 1); assert!(!background);
         let error = bootstrap_directory_with(&cfg, || std::future::ready(Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, "HTTP 403")))).await.err().unwrap();
         assert!(control::terminal_control_error(&error));
+    }
+
+    #[tokio::test]
+    async fn unforced_directory_fetch_failure_still_invokes_on_retry() {
+        let cfg = directory_config(None, false);
+        let mut observed: Vec<(u32, std::io::ErrorKind, String)> = Vec::new();
+        let (directory, targets, background) = bootstrap_directory_with_observer(
+            &cfg,
+            || std::future::ready(Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "control blackhole timed out"))),
+            |attempt, err| observed.push((attempt, err.kind(), err.to_string())),
+        )
+        .await
+        .unwrap();
+        assert!(directory.is_empty());
+        assert!(targets.is_empty());
+        assert!(background);
+        assert_eq!(observed.len(), 1, "force_relay=false must still report fetch_relays failures via on_retry");
+        assert_eq!(observed[0].0, 1);
+        assert_eq!(observed[0].1, std::io::ErrorKind::TimedOut);
+        assert!(observed[0].2.contains("blackhole timed out"));
     }
     #[test]
     fn retire_and_exit_failures_have_independent_retry_budgets() {

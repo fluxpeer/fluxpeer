@@ -719,6 +719,77 @@ mod tests {
         assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "tun_fd must not leak on bootstrap timeout");
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn gate4c_hanging_blackhole_control_times_out_within_sdk_budget_and_emits_on_retry() {
+        use std::io::Read;
+        use std::os::fd::IntoRawFd;
+
+        // Deterministic blackhole: accepts TCP sockets and never sends a single byte.
+        // Without Client::with_password's bounded timeout(8s) + force_relay=false on_retry,
+        // fetch_relays would hang past bootstrap_timeout_secs with zero retry events emitted.
+        let blackhole = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = blackhole.local_addr().unwrap();
+        let held = Arc::new(parking_lot::Mutex::new(Vec::<tokio::net::TcpStream>::new()));
+        let held_accept = held.clone();
+        let accept_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = blackhole.accept().await {
+                held_accept.lock().push(stream);
+            }
+        });
+
+        let (owned, mut peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        peer.set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+
+        let (priv_hex, _) = crate::config::keypair().unwrap();
+        let cfg = json!({
+            "private_key": priv_hex,
+            "device_id": "dev-blackhole",
+            "control_server": format!("http://{addr}"),
+            "auth_token": "blackhole_secret_token_777",
+            "listen_port": 0,
+            "tun_name": "fp-blackhole",
+            "prefix_len": 32,
+            "force_relay": false,
+            "bootstrap_timeout_secs": 11
+        })
+        .to_string();
+
+        let captured = Arc::new(parking_lot::Mutex::new(Vec::<Value>::new()));
+        let captured_cb = captured.clone();
+        let stats_cb: StatsFn = Arc::new(move |raw| {
+            if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                captured_cb.lock().push(v);
+            }
+        });
+
+        let started = std::time::Instant::now();
+        let err = crate::run_embedded_with_callbacks(&cfg, owned.into_raw_fd(), None, None, Some(stats_cb))
+            .await
+            .expect_err("hanging blackhole control must fail within bootstrap_timeout_secs");
+        let elapsed = started.elapsed();
+        accept_task.abort();
+        drop(held);
+
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(
+            elapsed >= Duration::from_secs(7) && elapsed < Duration::from_secs(15),
+            "expected bounded SDK timeout + bootstrap timeout (7s..15s), got {elapsed:?}"
+        );
+
+        let events = captured.lock().clone();
+        assert!(
+            !events.is_empty(),
+            "blackhole control with force_relay=false must emit on_retry diagnostics after SDK 8s timeout"
+        );
+        assert_eq!(events[0]["bootstrapStatus"], "retrying");
+        assert!(events[0]["retryAttempt"].as_u64().unwrap_or(0) >= 1);
+        let msg = events[0]["lastControlError"].as_str().unwrap_or("");
+        assert!(msg.contains("Control server unreachable"), "unexpected diagnostic: {msg}");
+        assert!(!msg.contains("blackhole_secret_token_777"), "diagnostic leaked auth_token");
+        assert_eq!(peer.read(&mut [0u8; 1]).unwrap(), 0, "tun_fd must not leak on blackhole timeout");
+    }
+
     #[tokio::test]
     async fn bootstrap_backoff_can_be_cancelled_immediately() {
         let mut delay = Backoff::default();

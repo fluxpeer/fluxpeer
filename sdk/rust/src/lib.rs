@@ -158,6 +158,12 @@ pub struct Client {
 }
 
 impl Client {
+    /// Bounded connect and per-request timeouts so silent firewall drops
+    /// (e.g. UFW DROP) fail fast and surface retry diagnostics instead of
+    /// hanging beyond mobile VPN bootstrap budgets.
+    pub const DEFAULT_CONNECT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(4);
+    pub const DEFAULT_REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(8);
+
     /// Construct a client with an explicit preconfigured `rustls::ClientConfig`
     /// (for custom trust roots, TLS 1.3-only, or RFC 10024 hybrid key-exchange profiles).
     /// When `require_https` is `true`, non-`https://` origins fail closed at construction time.
@@ -177,7 +183,8 @@ impl Client {
             };
         }
         let mut builder = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(10))
+            .connect_timeout(Self::DEFAULT_CONNECT_TIMEOUT)
+            .timeout(Self::DEFAULT_REQUEST_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .use_preconfigured_tls(tls_config);
         if !password.is_empty() {
@@ -211,7 +218,13 @@ impl Client {
     /// Explicit bearer for a caller-selected control origin. Redirects are disabled
     /// so credentials cannot follow a redirect to another origin.
     pub fn with_password(base: impl Into<String>, password: &str) -> Self {
-        Self::with_builder(base, password, reqwest::Client::builder())
+        Self::with_builder(
+            base,
+            password,
+            reqwest::Client::builder()
+                .connect_timeout(Self::DEFAULT_CONNECT_TIMEOUT)
+                .timeout(Self::DEFAULT_REQUEST_TIMEOUT),
+        )
     }
 
     /// Use a caller-owned DNS resolver for direct control connections. The URL,
@@ -220,7 +233,15 @@ impl Client {
     pub fn with_password_and_resolver<R: reqwest::dns::Resolve + 'static>(
         base: impl Into<String>, password: &str, resolver: std::sync::Arc<R>,
     ) -> Self {
-        Self::with_builder(base, password, reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(10)).dns_resolver(resolver))
+        Self::with_builder(
+            base,
+            password,
+            reqwest::Client::builder()
+                .no_proxy()
+                .connect_timeout(Self::DEFAULT_CONNECT_TIMEOUT)
+                .timeout(Self::DEFAULT_REQUEST_TIMEOUT)
+                .dns_resolver(resolver),
+        )
     }
 
     fn with_builder(base: impl Into<String>, password: &str, builder: reqwest::ClientBuilder) -> Self {
