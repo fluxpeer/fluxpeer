@@ -258,7 +258,7 @@ privately — see [`SECURITY.md`](SECURITY.md).
 
 ---
 
-fluxpeer is part of the **openprx** family. Status: actively developed; interfaces may
+fluxpeer is part of the **Sylvode** family. Status: actively developed; interfaces may
 change before a tagged 1.0.
 
 ## macOS exit provider (PF)

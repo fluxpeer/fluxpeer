@@ -1,6 +1,6 @@
 # Trademarks
 
-The names **"fluxpeer"** and **"openprx"**, and the fluxpeer logo and mesh mark, are
+The names **"fluxpeer"** and **"Sylvode"**, and the fluxpeer logo and mesh mark, are
 trademarks of the fluxpeer project. The open-source licenses in this repository
 ([BSD-3-Clause](LICENSE) for the core, [AGPL-3.0](LICENSE-AGPL-3.0.txt) for the clients)
 grant you rights to the **code** — they do **not** grant any right to use these names,
