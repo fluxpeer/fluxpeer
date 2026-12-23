@@ -21,23 +21,99 @@ ok(){ echo "  PASS: $1"; PASS=$((PASS+1)); }
 no(){ echo "  FAIL: $1"; FAIL=$((FAIL+1)); }
 [ -x "$B" ] || { echo "binary not found: $B (set FLUXPEER_BIN)"; exit 1; }
 
+cleanup() {
+  sudo pkill -9 -f "fluxpeer (control|relay|node run)" 2>/dev/null
+  sudo ip netns del $NS 2>/dev/null
+  sudo ip link del veth-h 2>/dev/null
+  for i in fpr0 fpr1; do sudo ip link del $i 2>/dev/null; done
+}
+trap cleanup EXIT
+
+pick_subnet() {
+  python3 - <<'PY'
+import ipaddress, subprocess, sys
+
+def collect_prefixes():
+    nets = []
+    route_out = subprocess.check_output(
+        ["ip", "-4", "route", "show"], text=True, stderr=subprocess.DEVNULL
+    )
+    for line in route_out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        target = parts[0]
+        if target == "default":
+            continue
+        if target in ("local", "broadcast", "multicast", "unreachable", "blackhole", "prohibit"):
+            if len(parts) < 2:
+                continue
+            target = parts[1]
+        try:
+            net = ipaddress.ip_network(target, strict=False)
+            if net.prefixlen > 0:
+                nets.append(net)
+        except ValueError:
+            pass
+    addr_out = subprocess.check_output(
+        ["ip", "-4", "addr", "show"], text=True, stderr=subprocess.DEVNULL
+    )
+    for line in addr_out.splitlines():
+        parts = line.split()
+        for idx, tok in enumerate(parts):
+            if tok == "inet" and idx + 1 < len(parts):
+                try:
+                    net = ipaddress.ip_network(parts[idx + 1], strict=False)
+                    if net.prefixlen > 0:
+                        nets.append(net)
+                except ValueError:
+                    pass
+    return nets
+
+used = collect_prefixes()
+candidates = [
+    "10.66.0.0/24",
+    "10.67.0.0/24",
+    "10.68.0.0/24",
+    "172.30.66.0/24",
+    "192.168.166.0/24",
+]
+for cand in candidates:
+    net = ipaddress.ip_network(cand)
+    if not any(net.overlaps(u) for u in used):
+        print(str(net.network_address).rsplit(".", 1)[0])
+        sys.exit(0)
+sys.stderr.write(f"no conflict-free RFC1918 /24 found among {candidates}; used={used}\n")
+sys.exit(1)
+PY
+}
+
 echo "===== teardown any prior run ====="
-sudo pkill -9 -f "fluxpeer (control|relay|node run)" 2>/dev/null
-sudo ip netns del $NS 2>/dev/null
-sudo ip link del veth-h 2>/dev/null
-for i in fpr0 fpr1; do sudo ip link del $i 2>/dev/null; done
+cleanup
 rm -rf "$D"; mkdir -p "$D/cfg"; sleep 1
 
-echo "===== netns + veth (host 10.0.0.1  <->  $NS 10.0.0.2) ====="
+SUBNET=${FLUXPEER_REG_SUBNET:-$(pick_subnet)} || { echo "  FAIL: pick conflict-free subnet"; exit 1; }
+HOST_IP="${SUBNET}.1"
+NS_IP="${SUBNET}.2"
+
+echo "===== netns + veth (host $HOST_IP  <->  $NS $NS_IP) ====="
 sudo ip netns add $NS
 sudo ip link add veth-h type veth peer name veth-n
 sudo ip link set veth-n netns $NS
-sudo ip addr add 10.0.0.1/24 dev veth-h
+sudo ip addr add $HOST_IP/24 dev veth-h
 sudo ip link set veth-h up
-sudo ip netns exec $NS ip addr add 10.0.0.2/24 dev veth-n
+sudo ip netns exec $NS ip addr add $NS_IP/24 dev veth-n
 sudo ip netns exec $NS ip link set veth-n up
 sudo ip netns exec $NS ip link set lo up
-sudo ip netns exec $NS ping -c1 -W2 10.0.0.1 >/dev/null 2>&1 && ok "veth link up" || no "veth link"
+if sudo ip netns exec $NS ping -c1 -W2 $HOST_IP >/dev/null 2>&1; then
+  ok "veth link up"
+else
+  no "veth link"
+  echo "  --- veth diagnostics ---"
+  ip -4 addr show veth-h 2>/dev/null | sed 's/^/    /'
+  ip -4 route show 2>/dev/null | sed 's/^/    /'
+  sudo ip netns exec $NS ip -4 addr show 2>/dev/null | sed 's/^/    /'
+fi
 
 echo "===== control-server (0.0.0.0:$CPORT, reachable from host + netns) ====="
 DATABASE_URL="sqlite://$D/db.sqlite?mode=rwc" FLUXPEER_CONTROL_ADDR=0.0.0.0:$CPORT \
@@ -45,8 +121,8 @@ DATABASE_URL="sqlite://$D/db.sqlite?mode=rwc" FLUXPEER_CONTROL_ADDR=0.0.0.0:$CPO
 for i in $(seq 1 20); do ss -ltn | grep -q ":$CPORT" && break; sleep 0.5; done
 ss -ltn | grep -q ":$CPORT" && ok "control-server up" || { no "control-server up"; exit 1; }
 
-export FLUXPEER_CONTROL_URL=http://10.0.0.1:$CPORT FLUXPEER_ADMIN_PASSWORD=reg
-CTRL=http://10.0.0.1:$CPORT
+export FLUXPEER_CONTROL_URL=http://$HOST_IP:$CPORT FLUXPEER_ADMIN_PASSWORD=reg
+CTRL=http://$HOST_IP:$CPORT
 
 echo "===== network + CSPRNG invites ====="
 $B ctl network create reg-net >/dev/null 2>&1
@@ -73,8 +149,8 @@ TOKB=$(python3 -c "import json;print(json.load(open('$D/cfg/B.json')).get('auth_
 ADDRB=$(curl -s -H "Authorization: Bearer $TOKB" $CTRL/api/v1/devices/$IDB/config | python3 -c "import sys,json;print(json.load(sys.stdin).get('address_v4',''))" 2>/dev/null)
 
 echo "===== set reachable endpoints (A on host veth, B on netns veth) ====="
-curl -s -X POST $CTRL/api/v1/devices/$IDA/endpoints -H 'content-type: application/json' -H "Authorization: Bearer $TOKA" -d "{\"endpoints\":[\"10.0.0.1:$PA\"]}" >/dev/null
-curl -s -X POST $CTRL/api/v1/devices/$IDB/endpoints -H 'content-type: application/json' -H "Authorization: Bearer $TOKB" -d "{\"endpoints\":[\"10.0.0.2:$PB\"]}" >/dev/null
+curl -s -X POST $CTRL/api/v1/devices/$IDA/endpoints -H 'content-type: application/json' -H "Authorization: Bearer $TOKA" -d "{\"endpoints\":[\"$HOST_IP:$PA\"]}" >/dev/null
+curl -s -X POST $CTRL/api/v1/devices/$IDB/endpoints -H 'content-type: application/json' -H "Authorization: Bearer $TOKB" -d "{\"endpoints\":[\"$NS_IP:$PB\"]}" >/dev/null
 ok "endpoints set"
 
 echo "===== run node-A (host) + node-B (in $NS) ====="
@@ -100,13 +176,27 @@ if echo "$XFER" | grep -qE '0 B received, 0 B sent' || [ -z "$XFER" ]; then no "
 echo "===== REVOKE-1 (revoke node-B, node-A must drop it live) ====="
 $B ctl device revoke "$IDB" >/dev/null 2>&1; sleep 4
 L2=$(ping -c3 -W2 $ADDRB 2>&1 | grep -oE '[0-9]+% packet loss' | grep -oE '^[0-9]+')
-[ "${L2:-0}" = "100" ] && ok "revoked node-B isolated (100% loss after revoke)" || no "revoke didn't isolate (loss=${L2}%)"
+if [ "${LOSS:-100}" != "0" ]; then
+  no "revoke isolation inconclusive (pre-revoke ping failed with loss=${LOSS:-?}%)"
+elif [ "${L2:-0}" = "100" ]; then
+  ok "revoked node-B isolated (100% loss after revoke)"
+else
+  no "revoke didn't isolate (loss=${L2}%)"
+fi
+
+if [ "$FAIL" -gt 0 ]; then
+  echo "===== failure diagnostics ====="
+  for f in "$D/A.log" "$D/B.log" "$D/control.log"; do
+    if [ -s "$f" ]; then
+      echo "  --- tail $f ---"
+      tail -n 30 "$f" | sed 's/^/    /'
+    fi
+  done
+fi
 
 echo "===== RESULTS: $PASS pass / $FAIL fail ====="
 echo "===== teardown ====="
-sudo pkill -9 -f "fluxpeer (control|node run)" 2>/dev/null
-sudo ip netns del $NS 2>/dev/null
-sudo ip link del veth-h 2>/dev/null
-for i in fpr0 fpr1; do sudo ip link del $i 2>/dev/null; done
+cleanup
+trap - EXIT
 echo "done"
 [ "$FAIL" -eq 0 ]

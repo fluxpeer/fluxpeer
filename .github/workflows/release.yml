@@ -19,21 +19,22 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-musl
+          - name: x86_64-unknown-linux-musl
+            targets: x86_64-unknown-linux-musl
             os: ubuntu-latest
             archive: tar.gz
             nfpm_arch: amd64
-          - target: aarch64-unknown-linux-musl
+          - name: aarch64-unknown-linux-musl
+            targets: aarch64-unknown-linux-musl
             os: ubuntu-24.04-arm
             archive: tar.gz
             nfpm_arch: arm64
-          - target: aarch64-apple-darwin
+          - name: apple-darwin
+            targets: aarch64-apple-darwin,x86_64-apple-darwin
             os: macos-latest
             archive: tar.gz
-          - target: x86_64-apple-darwin
-            os: macos-latest
-            archive: tar.gz
-          - target: x86_64-pc-windows-msvc
+          - name: x86_64-pc-windows-msvc
+            targets: x86_64-pc-windows-msvc
             os: windows-latest
             archive: zip
 
@@ -43,28 +44,48 @@ jobs:
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target }}
+          targets: ${{ matrix.targets }}
 
       - name: Install Linux musl tools
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y musl-tools
 
       - name: Build release binary
-        run: cargo build --release -p fluxpeer --target ${{ matrix.target }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for target in "${TARGETS[@]}"; do
+            cargo build --release -p fluxpeer --target "${target}"
+          done
 
       - name: Package archive (Unix)
         if: matrix.archive == 'tar.gz'
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
           fi
-          STAGE="fluxpeer-${TAG}-${{ matrix.target }}"
-          mkdir -p "${STAGE}"
-          cp "target/${{ matrix.target }}/release/fluxpeer" "${STAGE}/"
-          cp LICENSE README.md "${STAGE}/"
-          tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          IFS=',' read -ra TARGETS <<< "${{ matrix.targets }}"
+          for target in "${TARGETS[@]}"; do
+            BIN="target/${target}/release/fluxpeer"
+            if [ "${RUNNER_OS}" = "macOS" ]; then
+              ARCH_INFO="$(file -b "${BIN}")"
+              echo "Mach-O check (${target}): ${ARCH_INFO}"
+              case "${target}" in
+                aarch64-apple-darwin) echo "${ARCH_INFO}" | grep -q "arm64" ;;
+                x86_64-apple-darwin)  echo "${ARCH_INFO}" | grep -q "x86_64" ;;
+              esac
+            fi
+            STAGE="fluxpeer-${TAG}-${target}"
+            rm -rf "${STAGE}"
+            mkdir -p "${STAGE}"
+            cp "${BIN}" "${STAGE}/"
+            cp LICENSE README.md "${STAGE}/"
+            tar -czf "${STAGE}.tar.gz" "${STAGE}"
+          done
 
       - name: Package archive (Windows)
         if: matrix.archive == 'zip'
@@ -74,9 +95,10 @@ jobs:
           if ("${{ github.event_name }}" -eq "workflow_dispatch") {
             $tag = "${{ inputs.tag }}"
           }
-          $stage = "fluxpeer-$tag-${{ matrix.target }}"
+          $target = "${{ matrix.targets }}"
+          $stage = "fluxpeer-$tag-$target"
           New-Item -ItemType Directory -Force -Path $stage | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/fluxpeer.exe" "$stage/"
+          Copy-Item "target/$target/release/fluxpeer.exe" "$stage/"
           Copy-Item LICENSE, README.md "$stage/"
           Compress-Archive -Path $stage -DestinationPath "$stage.zip" -Force
 
@@ -84,6 +106,7 @@ jobs:
         if: matrix.nfpm_arch != ''
         shell: bash
         run: |
+          set -euo pipefail
           TAG="${GITHUB_REF_NAME}"
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             TAG="${{ inputs.tag }}"
@@ -95,14 +118,14 @@ jobs:
           chmod +x packaging/linux/postinstall.sh packaging/linux/preremove.sh
           export NFPM_ARCH="${{ matrix.nfpm_arch }}"
           export NFPM_VERSION="${TAG#v}"
-          export NFPM_BIN="target/${{ matrix.target }}/release/fluxpeer"
+          export NFPM_BIN="target/${{ matrix.targets }}/release/fluxpeer"
           envsubst < packaging/linux/nfpm.yaml > nfpm.rendered.yaml
           ./nfpm package --config nfpm.rendered.yaml --packager deb --target .
           ./nfpm package --config nfpm.rendered.yaml --packager rpm --target .
 
       - uses: actions/upload-artifact@v4
         with:
-          name: fluxpeer-${{ matrix.target }}
+          name: fluxpeer-${{ matrix.name }}
           path: |
             fluxpeer-*.${{ matrix.archive }}
             fluxpeer_*.deb
